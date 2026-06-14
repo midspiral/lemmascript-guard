@@ -26,7 +26,7 @@ class NotLowerable extends Error {}
 
 const GLOBALS = new Set(["Math", "Number", "undefined"]);
 
-interface Ctx { params: Set<string>; bound: Set<string>; fns: Set<string>; }
+interface Ctx { params: Set<string>; bound: Set<string>; fns: Set<string>; hoist?: Map<string, string>; }
 
 // ── RawExpr → executable TS (throws NotLowerable on a non-TS-resident symbol) ──
 function lower(e: RawExpr, ctx: Ctx): string {
@@ -39,7 +39,10 @@ function lower(e: RawExpr, ctx: Ctx): string {
       if (ctx.fns.has(e.name)) return `__core.${e.name}`;
       throw new NotLowerable(`unknown symbol '${e.name}' (not a param, bound var, or module function)`);
     case "field": return `${lower(e.obj, ctx)}.${e.field}`;
-    case "index": return `${lower(e.obj, ctx)}[${lower(e.idx, ctx)}]`;
+    case "index": {
+      const s = `${lower(e.obj, ctx)}[${lower(e.idx, ctx)}]`;
+      return ctx.hoist?.get(s) ?? s;
+    }
     case "call": return `${lower(e.fn, ctx)}(${e.args.map((a) => lower(a, ctx)).join(", ")})`;
     case "unop": return `(${e.op}${lower(e.expr, ctx)})`;
     case "conditional":
@@ -56,13 +59,46 @@ function lower(e: RawExpr, ctx: Ctx): string {
     case "exists": {
       const { lo, ubOp, ub } = quantRange(e, ctx);
       const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, e.var]) };
-      const body = lower(e.body, inner);
+      const { decls, body } = loopBody(e.body, e.var, inner);
       const hit = e.kind === "forall" ? `!(${body})` : `(${body})`;
       const found = e.kind === "forall" ? "false" : "true";
       const dflt = e.kind === "forall" ? "true" : "false";
-      return `(() => { for (let ${e.var} = ${lo}; ${e.var} ${ubOp} ${ub}; ${e.var}++) { if (${hit}) return ${found}; } return ${dflt}; })()`;
+      return `(() => { for (let ${e.var} = ${lo}; ${e.var} ${ubOp} ${ub}; ${e.var}++) { ${decls}if (${hit}) return ${found}; } return ${dflt}; })()`;
     }
     default: throw new NotLowerable(`unsupported expression kind '${e.kind}'`);
+  }
+}
+
+// A lowered forall/exists loop mutates its counter, so TS won't narrow an `arr[loopVar]`
+// accessed for a field. Hoist each such access to a loop-body `const` (a stable reference TS
+// does narrow); array indexing is side-effect-free, so the hoist preserves semantics.
+function loopBody(bodyExpr: RawExpr, loopVar: string, inner: Ctx): { decls: string; body: string } {
+  const hoist = new Map<string, string>();  // lowered `arr[idx]` → const name
+  collectHoist(bodyExpr, loopVar, inner, hoist);
+  const body = lower(bodyExpr, { ...inner, hoist });
+  const decls = [...hoist].map(([expr, name]) => `const ${name} = ${expr}; `).join("");
+  return { decls, body };
+}
+
+function collectHoist(e: RawExpr, loopVar: string, ctx: Ctx, hoist: Map<string, string>): void {
+  if (e.kind === "field" && e.obj.kind === "index") {
+    try {
+      const ids = lower(e.obj.idx, ctx).match(/[A-Za-z_$][\w$]*/g);
+      if (ids && ids.includes(loopVar)) {
+        const key = lower(e.obj, ctx);
+        if (!hoist.has(key)) hoist.set(key, `__e${hoist.size}`);
+      }
+    } catch { /* unlowerable index — leave it; it'll surface elsewhere */ }
+  }
+  switch (e.kind) {
+    case "field": collectHoist(e.obj, loopVar, ctx, hoist); return;
+    case "index": collectHoist(e.obj, loopVar, ctx, hoist); collectHoist(e.idx, loopVar, ctx, hoist); return;
+    case "call": collectHoist(e.fn, loopVar, ctx, hoist); e.args.forEach((a) => collectHoist(a, loopVar, ctx, hoist)); return;
+    case "binop": collectHoist(e.left, loopVar, ctx, hoist); collectHoist(e.right, loopVar, ctx, hoist); return;
+    case "unop": collectHoist(e.expr, loopVar, ctx, hoist); return;
+    case "conditional": collectHoist(e.cond, loopVar, ctx, hoist); collectHoist(e.then, loopVar, ctx, hoist); collectHoist(e.else, loopVar, ctx, hoist); return;
+    case "arrayLiteral": e.elems.forEach((x) => collectHoist(x, loopVar, ctx, hoist)); return;
+    default: return;  // nested forall/exists hoist their own; leaves stop here
   }
 }
 
@@ -148,10 +184,10 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<st
       if (ast.kind === "forall") {
         const { lo, ubOp, ub } = quantRange(ast, ctx);
         const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, ast.var]) };
-        const body = lower(ast.body, inner);
-        scan(lo); scan(ub); scan(body);
+        const { decls, body } = loopBody(ast.body, ast.var, inner);
+        scan(lo); scan(ub); scan(decls); scan(body);
         const w = `__w${i}`;
-        lines.push(`  const ${w} = ((): number => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { if (!(${body})) return ${ast.var}; } return -1; })();`);
+        lines.push(`  const ${w} = ((): number => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { ${decls}if (!(${body})) return ${ast.var}; } return -1; })();`);
         lines.push(`  const ${ok} = (${w} === -1);`);
         lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => ({ ${JSON.stringify(ast.var)}: ${w} })));`);
       } else {

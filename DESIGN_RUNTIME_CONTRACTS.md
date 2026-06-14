@@ -155,17 +155,15 @@ stays local while the generator is private.
 
 ## Coverage
 
-A drop-in generates for all 50 verified cores across the 20 README studies; 44 of the 45
+A drop-in generates for all 50 verified cores across the 20 README studies, and all 45
 non-empty drop-ins typecheck. The generalizations that got there: exported-boundary wrapping,
 structural `Parameters<>`/`ReturnType<>` signatures, ordered short-circuit clauses (which also
-give union narrowing), and signature reconstruction from `tsParams` (destructured, rest, and
-default params).
+give union narrowing), signature reconstruction from `tsParams` (destructured, rest, and
+default params), and hoisting `arr[loopVar]` to a loop-body `const` so forall clauses can
+narrow it.
 
 Two shapes carry no contract, so are not gaps:
 - **Empty guard** — brownfield in-place verification of non-exported helpers; nothing to wrap.
 - **Partial guard** — a clause naming a ghost `.dfy` predicate or unbounded quantifier has no
   TS body, so it is skipped (`// SKIPPED`, never faked) and the rest still enforced. This is
   the one genuine limit.
-
-The single drop-in that doesn't yet typecheck (pi `compaction`) is a fixable generator gap —
-see `TODO.md`.
