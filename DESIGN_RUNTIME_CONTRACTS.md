@@ -118,6 +118,12 @@ and unexported helpers aren't importable anyway (a file with no exported functio
 nothing). Each wrapper's signature is taken from the core itself —
 `(...args: Parameters<typeof __core.fn>): ReturnType<typeof __core.fn>` — so the drop-in
 never names or imports a core type, even a module-private one used in an exported signature.
+The inner `checks_` reconstructs each clause's variables from those `args` using the
+original-signature grouping the Raw IR carries (`tsParams`) — the prover-facing flat `params`
+having dropped it: a destructured object param is read field-by-field (`args[i].field`), a
+rest param sliced (`args.slice(i)`), and a parameter default mirrored as a native `checks_`
+default so JS applies it exactly as the core does. Types stay structural here too (`__P[i]`,
+indexed access, `NonNullable<…>`, an `infer`red rest), naming no core type.
 It is emitted to pass strict tsconfigs (erasable-only syntax — explicit fields, no parameter
 properties; `_`-prefixed unreferenced `checks_` params for `noUnusedParameters`; an
 `/* eslint-disable */` header), typechecked against the core, **committed** (so consumers
@@ -146,3 +152,20 @@ call throws `PreconditionError` (`computeBalance` length mismatch, `step` on a n
 model). It is what surfaced the three generalizations above — eventab masked them by
 exporting every function and using only primitive types. As with eventab, the integration
 stays local while the generator is private.
+
+## Coverage
+
+A drop-in generates for all 50 verified cores across the 20 README studies; 44 of the 45
+non-empty drop-ins typecheck. The generalizations that got there: exported-boundary wrapping,
+structural `Parameters<>`/`ReturnType<>` signatures, ordered short-circuit clauses (which also
+give union narrowing), and signature reconstruction from `tsParams` (destructured, rest, and
+default params).
+
+Two shapes carry no contract, so are not gaps:
+- **Empty guard** — brownfield in-place verification of non-exported helpers; nothing to wrap.
+- **Partial guard** — a clause naming a ghost `.dfy` predicate or unbounded quantifier has no
+  TS body, so it is skipped (`// SKIPPED`, never faked) and the rest still enforced. This is
+  the one genuine limit.
+
+The single drop-in that doesn't yet typecheck (pi `compaction`) is a fixable generator gap —
+see `TODO.md`.
