@@ -98,16 +98,19 @@ companion predicate above so it stays faithful, not a hand-mirror.
 ## Implementation
 
 `lemmascript-guard` is a separate project — a LemmaScript plugin checked out beside
-`LemmaScript` and the verified cores. It consumes only LemmaScript's public frontend and
-adds nothing to it: `lsguard FILE` (`src/guard.ts`) gets the Raw IR from the sibling's
-public `lsc extract` (so it needs no ts-morph of its own) and imports the pure,
+`LemmaScript` and the verified cores. It consumes LemmaScript's public frontend and adds
+nothing *guard-specific* to it: `lsguard FILE` (`src/guard.ts`) gets the Raw IR from the
+sibling's public `lsc extract` (so it needs no ts-morph of its own) and imports the pure,
 ts-morph-free `parseExpr` + IR types. The emitter (`guard-command.ts`) re-parses each
 `//@ requires` string into a `RawExpr` and lowers it to executable TS (near 1:1, with
 `==>`/`<==>` rewrites and `forall` → a witness scan over the `lo<=v && v<hi` range;
 non-TS-resident clauses skipped with a warning). Working pre-transform keeps the original
-names. It wraps only the **exported boundary**; core → core calls stay raw. The generated
-`.guarded.ts` is typechecked against the core, **committed** (so consumers import it with
-no build step), regenerated, never hand-edited.
+names. It wraps only the **exported boundary** — read from a generic `exported` flag the
+Raw IR now carries (`extract` via `getExportedDeclarations()`); core → core calls stay raw,
+and unexported helpers aren't importable anyway. The drop-in `import type`s the named types
+its signatures use, and is emitted to pass strict tsconfigs (erasable-only syntax,
+`noUnusedParameters`). It is typechecked against the core, **committed** (so consumers
+import it with no build step), regenerated, never hand-edited.
 
 **Opt-in & CI.** A source file carries `//@ guarded` to mark it for the sweep (a marker
 only — it doesn't gate generation). Run from a project, `check-guarded.sh` regenerates the
@@ -121,3 +124,14 @@ hundreds of ns per call at UI sizes, negligible.
 
 Shipped on eventab: `src/allocate.guarded.ts` (13 functions), typechecks, 12 core +
 10 browser checks green.
+
+Second study — **clear-split** (`src/logic/logic.guarded.ts`, 6 functions): a verified
+*reducer* rather than eventab's pure allocators. `step` is guarded by `inv(model)` (an
+in-module call to the exported invariant) and `computeBalance` by six relational length
+bounds; the React shell swaps to the drop-in and gates accept/reject on the verified
+`validAction` instead of re-stating `from !== to`. Browser-verified end-to-end
+(conservation holds; self-payment refused by the verified gate; no console errors) and an
+out-of-contract call throws `PreconditionError` (`computeBalance` length mismatch,
+`step` on a non-`inv` model). It is what surfaced the three generalizations above — eventab
+masked them by exporting every function and using only primitive types. As with eventab,
+the integration stays local while the generator is private.
