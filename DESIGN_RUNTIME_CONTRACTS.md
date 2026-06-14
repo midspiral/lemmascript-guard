@@ -1,0 +1,123 @@
+# DESIGN_RUNTIME_CONTRACTS.md — a drop-in protected core
+
+**Status:** implemented — `lemmascript-guard` plugin (`lsguard`, `check-guarded.sh`)
+**Date:** 2026-06-13
+**Trigger:** every shipped study pairs a verified core with an untrusted shell
+that may only call the proven ops in-contract. Today the shell re-states each
+`//@ requires` by hand (eventab's `hasItems`/`fullyPaid`, `ui/src/App.tsx`),
+with nothing tying the guard to the clause it mirrors — so it drifts. Running
+example, modified on the fly:
+[`midspiral/eventab-lemmascript`](https://github.com/midspiral/eventab-lemmascript/).
+
+## The idea
+
+A precondition is a predicate over a function's inputs only. lsc already parses
+`//@ requires` into `Expr[]` (`tools/src/ir.ts:93`) and lowers it to Dafny.
+Lower it once more, to executable TS, and emit a **drop-in module** with the
+*same exports and signatures* as the core:
+
+```ts
+import { bill, balances, settleRounded } from "../../src/allocate.guarded";
+```
+
+Each guarded function checks its own `requires`, then delegates to the verified
+impl. The client swaps one import and **deletes every hand-guard** — the core
+defends its contract, the caller never re-states it.
+
+## On violation: throw
+
+Out-of-contract is a bug — the proof promises nothing there, so returning a
+typed default would fabricate an answer. Throwing is the only honest semantics
+that keeps return types identical (a true drop-in). The error always **carries the full structured cause** as fields:
+
+```ts
+class PreconditionError extends Error {
+  fn: string; clause: string; clauseId: string;
+  args: unknown[];   // raw inputs — to reproduce
+  detail: unknown;   // the failing clause's evaluated operands; a forall → the falsifying witness
+}
+```
+
+`detail` is the debugging payload the AST lets us capture: each operand's actual
+value — `{ "sumTo(paid)": 4224, "sumTo(owed)": 4220 }`, or for
+`forall(k, weights[k] >= 0)` the witness `{ k: 3, value: -2 }` — so you see
+*why* it broke, not just the inputs. Call site comes free from `extends Error`
+(`.stack`). `message` stays the safe summary `precondition failed in {fn}:
+{clause}` — values live on the fields, not the string (they'd leak money/tokens
+into casual logs). `clauseId` is a stable id so dashboards key on it, not phrasing.
+
+## What's generatable
+
+A clause is emittable iff every symbol it names is **TS-resident** — a
+comparison/arithmetic op, `.length`, a bounded `forall` (→ `.every`), or a call
+to a TS function in the module (eventab's `sumTo`, `src/allocate.ts:33`).
+Clauses naming a ghost-only `.dfy` predicate or an unbounded quantifier have no
+TS body. The function is still emitted (the drop-in stays complete) with its
+lowerable clauses checked; each ghost clause is **skipped with a warning**,
+never faked — a silent `true` would launder unchecked as checked.
+
+**Eventab has zero such clauses** — every `requires` is comparisons, `.length`,
+bounded `forall`, and `sumTo` — so its guarded core is *complete*. That is why
+it's the pilot, ahead of the graph-shaped studies that will hit ghost
+predicates.
+
+## Companion predicate (for expected states)
+
+A UI distinguishes *expected* not-yet-valid states (tab not fully paid →
+render a prompt) from *unexpected* bugs (wrong array wired). Throwing fits the
+bug, not the prompt. So the same generator also emits, **under a `can`
+namespace**, a boolean predicate per function — called *only to decide what to
+render*, never to re-derive the contract. The top-level exports stay the
+pristine drop-in (the core's exact names); the predicates live beside them:
+
+```ts
+import { balances, can } from "../../src/allocate.guarded";
+if (can.balances(paidV, totals)) { bal = balances(paidV, totals); /* … */ }
+```
+
+`can.balances(...)` returns `boolean`, projected from the same per-clause checks
+the guard runs — no extra logic, so it's always emitted. eventab's
+`hasItems`/`fullyPaid` become `can.bill(...)` / `can.balances(...)`.
+
+## eventab, before → after
+
+```ts
+// one-line swap — every call below is now contract-protected:
+import { itemShare, bill, balances, settleRounded } from "../../src/allocate.guarded";
+```
+
+The shell's hand-guards (`hasItems`, `fullyPaid`) stop being load-bearing for
+correctness: the core enforces, so one that ever drifts from its clause throws
+loudly instead of silently computing a wrong number. `bill` now also checks
+`sumTo(itemVectors[i], n) === prices[i]` — the `itemShare → bill` composition
+glue the shell never checked and no per-function proof covers. The prose
+contract block and the precondition field-comments on `Result` delete; where a
+check still drives *rendering* (the not-fully-paid screen), back it with the
+companion predicate above so it stays faithful, not a hand-mirror.
+
+## Implementation
+
+`lemmascript-guard` is a separate project — a LemmaScript plugin checked out beside
+`LemmaScript` and the verified cores. It consumes only LemmaScript's public frontend and
+adds nothing to it: `lsguard FILE` (`src/guard.ts`) gets the Raw IR from the sibling's
+public `lsc extract` (so it needs no ts-morph of its own) and imports the pure,
+ts-morph-free `parseExpr` + IR types. The emitter (`guard-command.ts`) re-parses each
+`//@ requires` string into a `RawExpr` and lowers it to executable TS (near 1:1, with
+`==>`/`<==>` rewrites and `forall` → a witness scan over the `lo<=v && v<hi` range;
+non-TS-resident clauses skipped with a warning). Working pre-transform keeps the original
+names. It wraps only the **exported boundary**; core → core calls stay raw. The generated
+`.guarded.ts` is typechecked against the core, **committed** (so consumers import it with
+no build step), regenerated, never hand-edited.
+
+**Opt-in & CI.** A source file carries `//@ guarded` to mark it for the sweep (a marker
+only — it doesn't gate generation). Run from a project, `check-guarded.sh` regenerates the
+drop-ins of the `//@ guarded` subset of its `LemmaScript-files.txt`. The drift gate matches
+`.dfy.gen`: the project's CI regenerates, then `git diff --exit-code -- '*.guarded.ts'`
+confirms the committed file matched the source.
+
+**Cost.** The guard re-evaluates the precondition once — same complexity class as the
+function, a constant factor (≈1.0–1.5× in eventab, → 1.0 as the body dominates): tens–
+hundreds of ns per call at UI sizes, negligible.
+
+Shipped on eventab: `src/allocate.guarded.ts` (13 functions), typechecks, 12 core +
+10 browser checks green.
