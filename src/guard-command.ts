@@ -173,45 +173,43 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<st
   return { lines, used };
 }
 
-// Map each spec param (an entry of `params`, in order) to its TS type and the runtime
-// accessor over the wrapper's `args`, using the original-signature grouping the Raw IR
-// carries in `tsParams`. Types stay structural off `Parameters<>` (`__P[i]`, an indexed
-// access for a destructured field, an `infer`red rest) so the drop-in still never names a
-// core type. For an all-`simple` signature this is the identity (`__P[i]` / `args[i]`), so
-// the wrapper keeps calling `...args` and the output is unchanged; a destructured object or
-// rest param is the only place the flattened view and the real arg tuple diverge.
-function paramBinding(fn: RawFunction): { name: string; type: string; access: string }[] {
+interface Binding { name: string; type: string; access: string; dflt?: string }
+
+// Each spec param → its checks_ param type, the accessor over the wrapper's `args`, and any
+// default (emitted verbatim as a native checks_ default).
+function paramBinding(fn: RawFunction): Binding[] {
   const P = `__P_${fn.name}`;
   const tsParams = fn.tsParams ?? fn.params.map((p) => ({ kind: "simple" as const, binds: [p.name] }));
-  const out: { name: string; type: string; access: string }[] = [];
+  const out: Binding[] = [];
+  const bind = (tp: { defaults?: Record<string, string> }, name: string, type: string, access: string) => {
+    const dflt = tp.defaults?.[name];
+    out.push(dflt !== undefined ? { name, type: `NonNullable<${type}>`, access, dflt } : { name, type, access });
+  };
   tsParams.forEach((tp, i) => {
     if (tp.kind === "object")
-      for (const f of tp.binds) out.push({ name: f, type: `${P}[${i}][${JSON.stringify(f)}]`, access: `args[${i}].${f}` });
+      for (const f of tp.binds) bind(tp, f, `${P}[${i}][${JSON.stringify(f)}]`, `args[${i}].${f}`);
     else if (tp.kind === "rest")
       out.push({ name: tp.binds[0], type: `__Rest_${fn.name}`, access: `(args.slice(${i}) as __Rest_${fn.name})` });
     else
-      out.push({ name: tp.binds[0], type: `${P}[${i}]`, access: `args[${i}]` });
+      bind(tp, tp.binds[0], `${P}[${i}]`, `args[${i}]`);
   });
   return out;
 }
 
-// `...args` when the flattened params line up 1:1 with the real tuple (no projection
-// needed), else the per-param accessors. Used by both the wrapper and the `can.*` entry.
-function callArgs(fn: RawFunction): string {
+function callArgs(fn: RawFunction, binding: Binding[]): string {
   if (!fn.tsParams || fn.tsParams.every((tp) => tp.kind === "simple")) return "...args";
-  return paramBinding(fn).map((b) => b.access).join(", ");
+  return binding.map((b) => b.access).join(", ");
 }
 
-function emitFunction(fn: RawFunction, ctx: Ctx): string {
+function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): string {
   const { lines, used } = buildChecks(fn, ctx);
   const checksBody = [`  const __cs: __Check[] = [];`, ...lines, `  return __cs;`].join("\n");
-  // Signatures are taken from the core itself (Parameters/ReturnType of typeof __core.fn),
-  // so the drop-in never has to name — or import — a core type, even a module-private one
-  // used in an exported signature. ones no clause references are underscored (TS skips
-  // `_`-prefixed under noUnusedParameters).
+  const usedAll = new Set(used);  // a param a sibling's default references is used, not underscored
+  for (const b of binding) if (b.dflt) for (const m of b.dflt.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) usedAll.add(m);
   const P = `__P_${fn.name}`;
-  const checksParams = paramBinding(fn).map((b) => `${used.has(b.name) ? b.name : "_" + b.name}: ${b.type}`).join(", ");
-  // A rest param's type is the tail of the tuple, inferred structurally so no core type is named.
+  const checksParams = binding
+    .map((b) => `${usedAll.has(b.name) ? b.name : "_" + b.name}: ${b.type}${b.dflt !== undefined ? ` = ${b.dflt}` : ""}`)
+    .join(", ");
   const restAt = (fn.tsParams ?? []).findIndex((tp) => tp.kind === "rest");
   const typeDecls = [`type ${P} = Parameters<typeof __core.${fn.name}>;`];
   if (restAt >= 0)
@@ -222,7 +220,7 @@ function emitFunction(fn: RawFunction, ctx: Ctx): string {
     checksBody,
     `}`,
     `export function ${fn.name}(...args: ${P}): ReturnType<typeof __core.${fn.name}> {`,
-    `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(${callArgs(fn)}), () => __core.${fn.name}(...args));`,
+    `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(${callArgs(fn, binding)}), () => __core.${fn.name}(...args));`,
     `}`,
   ].join("\n");
 }
@@ -234,13 +232,15 @@ export function runGuard(raw: RawModule, outPath: string): void {
   if (fns.length === 0) { console.log(`Skipped ${outPath} (no exported functions to guard)`); return; }
   const fnNames = new Set(fns.map((f) => f.name));
 
-  const blocks = fns.map((fn) => {
+  const perFn = fns.map((fn) => {
     const ctx: Ctx = { params: new Set(fn.params.map((p) => p.name)), bound: new Set(), fns: fnNames };
-    return emitFunction(fn, ctx);
+    const binding = paramBinding(fn);
+    return { fn, binding, block: emitFunction(fn, ctx, binding) };
   });
+  const blocks = perFn.map((x) => x.block);
 
-  const canEntries = fns.map((fn) =>
-    `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn)})),`);
+  const canEntries = perFn.map(({ fn, binding }) =>
+    `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn, binding)})),`);
 
   const header = [
     `/* eslint-disable */`,
