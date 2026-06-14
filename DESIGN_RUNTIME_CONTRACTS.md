@@ -107,9 +107,13 @@ ts-morph-free `parseExpr` + IR types. The emitter (`guard-command.ts`) re-parses
 non-TS-resident clauses skipped with a warning). Working pre-transform keeps the original
 names. It wraps only the **exported boundary** — read from a generic `exported` flag the
 Raw IR now carries (`extract` via `getExportedDeclarations()`); core → core calls stay raw,
-and unexported helpers aren't importable anyway. The drop-in `import type`s the named types
-its signatures use, and is emitted to pass strict tsconfigs (erasable-only syntax,
-`noUnusedParameters`). It is typechecked against the core, **committed** (so consumers
+and unexported helpers aren't importable anyway (a file with no exported functions emits
+nothing). Each wrapper's signature is taken from the core itself —
+`(...args: Parameters<typeof __core.fn>): ReturnType<typeof __core.fn>` — so the drop-in
+never names or imports a core type, even a module-private one used in an exported signature.
+It is emitted to pass strict tsconfigs (erasable-only syntax — explicit fields, no parameter
+properties; `_`-prefixed unreferenced `checks_` params for `noUnusedParameters`; an
+`/* eslint-disable */` header), typechecked against the core, **committed** (so consumers
 import it with no build step), regenerated, never hand-edited.
 
 **Opt-in & CI.** A source file carries `//@ guarded` to mark it for the sweep (a marker
