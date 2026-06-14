@@ -8,7 +8,7 @@ Goal: generate a `.guarded.ts` drop-in for every verified core listed in
 located `PreconditionError` instead of a silent wrong answer).
 
 **Result: 50 cores across 20 studies all generate; after dropping 5 empties, 45 drop-ins
-remain and 40 typecheck.** Drop-ins were left in place (not committed by us — stash per
+remain and 41 typecheck** (was 40; henri `permissions` fixed — see below). Drop-ins were left in place (not committed by us — stash per
 repo as needed). The isolated typecheck used a strict standalone `tsc` on `core + core.guarded.ts`,
 counting only errors that land inside the `.guarded.ts` file.
 
@@ -29,21 +29,32 @@ counting only errors that land inside the `.guarded.ts` file.
 - **Strict-tsconfig-clean output** — erasable `PreconditionError` (no parameter
   properties), `_`-prefixed unreferenced `checks_` params (for `noUnusedParameters`),
   `/* eslint-disable */` header.
+- **Ordered, short-circuiting clauses** — each `//@ requires` lowers to a sequential
+  `const __ok<i> = …; __cs.push(…); if (!__ok<i>) return __cs;` instead of one array
+  literal. A failed clause stops evaluation (never evaluates a later clause that's
+  ill-defined when an earlier one fails), and an earlier discriminant clause narrows the
+  type for later clauses + their detail closures — matching how Dafny assumes earlier
+  `requires` when checking a later clause. This fixed henri `permissions` (the
+  cross-clause narrowing gap below) and re-typechecks all 31 on-disk drop-ins with no
+  regression.
 
-## OPEN — 5 drop-ins still don't typecheck (4 distinct gaps, all gnarlier brownfield cores)
+## OPEN — 3 drop-ins still don't typecheck (3 distinct gaps, all gnarlier brownfield cores)
 
 | Core | Gap | Fix size |
 |---|---|---|
 | xyflow `getEdgeCenter`, `rectToBox` (`utils/edges/general.ts`, `utils/general.ts`) | **Destructured object param** — `extract` flattens `{sourceX,…}: T` into N params, so they no longer align with the core's length-1 `Parameters` tuple → `__P[i]` out of range | bounded |
 | opencode `evaluate` (`permission/evaluate.ts`) | **Rest param** — `evaluate(p, pat, ...rulesets: Rule[][])`; a rest-tuple won't spread into a fixed-arity `checks_` (TS2556) | bounded |
-| henri `permissions.ts` (the relational lemma over `Req`) | **Cross-clause narrowing** — `req.tool` on a `Req` union is narrowed by a *sibling* `req.kind==="path"` clause; the guard evaluates each `//@ requires` independently, so the narrowing is lost (TS2339) | hard |
 | pi `compaction.ts` | **Spec field not on the declared type** — a clause reads `entry.message`, which the core only reaches via an `as` cast → not on `SessionTreeEntry` (TS2339) | hard |
 
+**FIXED — henri `permissions.ts` (the relational lemma over `Req`):** cross-clause
+narrowing — `req.tool` on a `Req` union is narrowed by a sibling `req.kind==="path"`
+clause. Resolved by lowering clauses in order as short-circuiting statements (see
+"Landed this round"): the discriminant clause now narrows `req` for the later clause.
+
 **Recommendation:** the two *bounded* gaps (destructured object params, rest params) are
-worth a generator fix → ~43/45. The two *hard* ones reference something not expressible
-over the function's public signature (a union arm needing narrowing; a field behind a
-cast) — those cores are weak guard fits; prefer recording as known limitations over
-contorting the generator.
+worth a generator fix → ~44/45. The one remaining *hard* gap (pi) reads a field behind an
+`as` cast that isn't on the function's public signature — not expressible over the public
+type; prefer recording as a known limitation over contorting the generator.
 
 Sketch for the bounded fixes:
 - **Destructuring**: type a param by `p.tsType` when it's primitive/safe (flattened field

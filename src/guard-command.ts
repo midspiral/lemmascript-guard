@@ -132,12 +132,16 @@ function collectNotable(e: RawExpr, ctx: Ctx, out: Map<string, string>): void {
 }
 
 // ── per-function check table ──────────────────────────────────────────
-function buildChecks(fn: RawFunction, ctx: Ctx): { preamble: string[]; entries: string[]; skipped: string[]; used: Set<string> } {
-  const preamble: string[] = [], entries: string[] = [], skipped: string[] = [];
+// Clauses lower IN ORDER as short-circuiting statements (not one array literal) so a
+// failed clause stops evaluation and earlier clauses narrow types for later ones —
+// matching how Dafny assumes earlier `requires` when checking a later clause.
+function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<string> } {
+  const lines: string[] = [];
   const used = new Set<string>();  // params referenced by some clause's executable code
   const scan = (s: string) => { for (const m of s.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) used.add(m); };
   fn.requires.forEach((src, i) => {
     const id = `${fn.name}#${i}`;
+    const ok = `__ok${i}`;
     try {
       const ast = parseExpr(src);
       const clauseLit = JSON.stringify(src);
@@ -147,28 +151,31 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { preamble: string[]; entries: 
         const body = lower(ast.body, inner);
         scan(lo); scan(ub); scan(body);
         const w = `__w${i}`;
-        preamble.push(`  const ${w} = ((): number => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { if (!(${body})) return ${ast.var}; } return -1; })();`);
-        entries.push(`    __C(${JSON.stringify(id)}, ${clauseLit}, ${w} === -1, () => ({ ${JSON.stringify(ast.var)}: ${w} })),`);
+        lines.push(`  const ${w} = ((): number => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { if (!(${body})) return ${ast.var}; } return -1; })();`);
+        lines.push(`  const ${ok} = (${w} === -1);`);
+        lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => ({ ${JSON.stringify(ast.var)}: ${w} })));`);
       } else {
-        const ok = lower(ast, ctx);
+        const okExpr = lower(ast, ctx);
         const notes = new Map<string, string>();
         collectNotable(ast, ctx, notes);
-        scan(ok); for (const [, v] of notes) scan(v);
+        scan(okExpr); for (const [, v] of notes) scan(v);
         const detail = `{ ${[...notes].map(([k, v]) => `${JSON.stringify(k)}: ${v}`).join(", ")} }`;
-        entries.push(`    __C(${JSON.stringify(id)}, ${clauseLit}, (${ok}), () => (${detail})),`);
+        lines.push(`  const ${ok} = (${okExpr});`);
+        lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => (${detail})));`);
       }
+      lines.push(`  if (!${ok}) return __cs;`);
     } catch (err) {
       if (!(err instanceof NotLowerable)) throw err;
-      skipped.push(`  // SKIPPED ${id} (${err.message}): ${src}`);
+      lines.push(`  // SKIPPED ${id} (${err.message}): ${src}`);
       console.warn(`  warning: ${fn.name} — unlowerable clause skipped (${err.message}): ${src}`);
     }
   });
-  return { preamble, entries, skipped, used };
+  return { lines, used };
 }
 
 function emitFunction(fn: RawFunction, ctx: Ctx): string {
-  const { preamble, entries, skipped, used } = buildChecks(fn, ctx);
-  const checksBody = [...skipped, ...preamble, `  return [`, ...entries, `  ];`].join("\n");
+  const { lines, used } = buildChecks(fn, ctx);
+  const checksBody = [`  const __cs: __Check[] = [];`, ...lines, `  return __cs;`].join("\n");
   // Signatures are taken from the core itself (Parameters/ReturnType of typeof __core.fn),
   // so the drop-in never has to name — or import — a core type, even a module-private one
   // used in an exported signature. checks_ params are typed positionally off that tuple;

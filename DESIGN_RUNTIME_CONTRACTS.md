@@ -104,8 +104,15 @@ sibling's public `lsc extract` (so it needs no ts-morph of its own) and imports 
 ts-morph-free `parseExpr` + IR types. The emitter (`guard-command.ts`) re-parses each
 `//@ requires` string into a `RawExpr` and lowers it to executable TS (near 1:1, with
 `==>`/`<==>` rewrites and `forall` → a witness scan over the `lo<=v && v<hi` range;
-non-TS-resident clauses skipped with a warning). Working pre-transform keeps the original
-names. It wraps only the **exported boundary** — read from a generic `exported` flag the
+non-TS-resident clauses skipped with a warning). A function's clauses are lowered **in
+order** as short-circuiting checks — each is evaluated only once the earlier ones hold, and
+evaluation stops at the first failure (the same clause the guard throws on). This is the
+faithful runtime reading of a precondition conjunction, and it is the order Dafny already
+uses, checking each `requires` assuming the earlier ones. So a later clause may both *depend
+on* an earlier one at runtime (a field access well-defined only once a union's discriminant
+is fixed) and be *type-narrowed* by it under TypeScript's control-flow analysis (the
+discriminated-union arm an earlier clause establishes is visible to later clauses and their
+`detail` closures). Working pre-transform keeps the original names. It wraps only the **exported boundary** — read from a generic `exported` flag the
 Raw IR now carries (`extract` via `getExportedDeclarations()`); core → core calls stay raw,
 and unexported helpers aren't importable anyway (a file with no exported functions emits
 nothing). Each wrapper's signature is taken from the core itself —
