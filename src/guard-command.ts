@@ -173,22 +173,56 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<st
   return { lines, used };
 }
 
+// Map each spec param (an entry of `params`, in order) to its TS type and the runtime
+// accessor over the wrapper's `args`, using the original-signature grouping the Raw IR
+// carries in `tsParams`. Types stay structural off `Parameters<>` (`__P[i]`, an indexed
+// access for a destructured field, an `infer`red rest) so the drop-in still never names a
+// core type. For an all-`simple` signature this is the identity (`__P[i]` / `args[i]`), so
+// the wrapper keeps calling `...args` and the output is unchanged; a destructured object or
+// rest param is the only place the flattened view and the real arg tuple diverge.
+function paramBinding(fn: RawFunction): { name: string; type: string; access: string }[] {
+  const P = `__P_${fn.name}`;
+  const tsParams = fn.tsParams ?? fn.params.map((p) => ({ kind: "simple" as const, binds: [p.name] }));
+  const out: { name: string; type: string; access: string }[] = [];
+  tsParams.forEach((tp, i) => {
+    if (tp.kind === "object")
+      for (const f of tp.binds) out.push({ name: f, type: `${P}[${i}][${JSON.stringify(f)}]`, access: `args[${i}].${f}` });
+    else if (tp.kind === "rest")
+      out.push({ name: tp.binds[0], type: `__Rest_${fn.name}`, access: `(args.slice(${i}) as __Rest_${fn.name})` });
+    else
+      out.push({ name: tp.binds[0], type: `${P}[${i}]`, access: `args[${i}]` });
+  });
+  return out;
+}
+
+// `...args` when the flattened params line up 1:1 with the real tuple (no projection
+// needed), else the per-param accessors. Used by both the wrapper and the `can.*` entry.
+function callArgs(fn: RawFunction): string {
+  if (!fn.tsParams || fn.tsParams.every((tp) => tp.kind === "simple")) return "...args";
+  return paramBinding(fn).map((b) => b.access).join(", ");
+}
+
 function emitFunction(fn: RawFunction, ctx: Ctx): string {
   const { lines, used } = buildChecks(fn, ctx);
   const checksBody = [`  const __cs: __Check[] = [];`, ...lines, `  return __cs;`].join("\n");
   // Signatures are taken from the core itself (Parameters/ReturnType of typeof __core.fn),
   // so the drop-in never has to name — or import — a core type, even a module-private one
-  // used in an exported signature. checks_ params are typed positionally off that tuple;
-  // ones no clause references are underscored (TS skips `_`-prefixed under noUnusedParameters).
+  // used in an exported signature. ones no clause references are underscored (TS skips
+  // `_`-prefixed under noUnusedParameters).
   const P = `__P_${fn.name}`;
-  const checksParams = fn.params.map((p, i) => `${used.has(p.name) ? p.name : "_" + p.name}: ${P}[${i}]`).join(", ");
+  const checksParams = paramBinding(fn).map((b) => `${used.has(b.name) ? b.name : "_" + b.name}: ${b.type}`).join(", ");
+  // A rest param's type is the tail of the tuple, inferred structurally so no core type is named.
+  const restAt = (fn.tsParams ?? []).findIndex((tp) => tp.kind === "rest");
+  const typeDecls = [`type ${P} = Parameters<typeof __core.${fn.name}>;`];
+  if (restAt >= 0)
+    typeDecls.push(`type __Rest_${fn.name} = ${P} extends [${[...Array(restAt).fill("unknown"), "...infer __R"].join(", ")}] ? __R : never;`);
   return [
-    `type ${P} = Parameters<typeof __core.${fn.name}>;`,
+    ...typeDecls,
     `function checks_${fn.name}(${checksParams}): __Check[] {`,
     checksBody,
     `}`,
     `export function ${fn.name}(...args: ${P}): ReturnType<typeof __core.${fn.name}> {`,
-    `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(...args), () => __core.${fn.name}(...args));`,
+    `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(${callArgs(fn)}), () => __core.${fn.name}(...args));`,
     `}`,
   ].join("\n");
 }
@@ -206,7 +240,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
   });
 
   const canEntries = fns.map((fn) =>
-    `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(...args)),`);
+    `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn)})),`);
 
   const header = [
     `/* eslint-disable */`,
