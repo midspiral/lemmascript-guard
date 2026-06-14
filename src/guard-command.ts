@@ -166,25 +166,22 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { preamble: string[]; entries: 
   return { preamble, entries, skipped, used };
 }
 
-function sig(fn: RawFunction): string {
-  const tp = fn.typeParams.length ? `<${fn.typeParams.join(", ")}>` : "";
-  const params = fn.params.map((p) => `${p.name}: ${p.tsType}`).join(", ");
-  return `${tp}(${params}): ${fn.returnType}`;
-}
-const argList = (fn: RawFunction) => fn.params.map((p) => p.name).join(", ");
-
 function emitFunction(fn: RawFunction, ctx: Ctx): string {
   const { preamble, entries, skipped, used } = buildChecks(fn, ctx);
   const checksBody = [...skipped, ...preamble, `  return [`, ...entries, `  ];`].join("\n");
-  const args = argList(fn);
-  // Underscore params no clause references (TS skips `_`-prefixed under noUnusedParameters).
-  const checksParams = fn.params.map((p) => `${used.has(p.name) ? p.name : "_" + p.name}: ${p.tsType}`).join(", ");
+  // Signatures are taken from the core itself (Parameters/ReturnType of typeof __core.fn),
+  // so the drop-in never has to name — or import — a core type, even a module-private one
+  // used in an exported signature. checks_ params are typed positionally off that tuple;
+  // ones no clause references are underscored (TS skips `_`-prefixed under noUnusedParameters).
+  const P = `__P_${fn.name}`;
+  const checksParams = fn.params.map((p, i) => `${used.has(p.name) ? p.name : "_" + p.name}: ${P}[${i}]`).join(", ");
   return [
+    `type ${P} = Parameters<typeof __core.${fn.name}>;`,
     `function checks_${fn.name}(${checksParams}): __Check[] {`,
     checksBody,
     `}`,
-    `export function ${fn.name}${sig(fn)} {`,
-    `  return __enforce(${JSON.stringify(fn.name)}, [${args}], checks_${fn.name}(${args}), () => __core.${fn.name}(${args}));`,
+    `export function ${fn.name}(...args: ${P}): ReturnType<typeof __core.${fn.name}> {`,
+    `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(...args), () => __core.${fn.name}(...args));`,
     `}`,
   ].join("\n");
 }
@@ -193,6 +190,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
   const base = path.basename(raw.file, ".ts");
   // Wrap only the export surface; unexported helpers stay raw (and aren't importable).
   const fns = raw.functions.filter((f) => f.exported);
+  if (fns.length === 0) { console.log(`Skipped ${outPath} (no exported functions to guard)`); return; }
   const fnNames = new Set(fns.map((f) => f.name));
 
   const blocks = fns.map((fn) => {
@@ -201,17 +199,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
   });
 
   const canEntries = fns.map((fn) =>
-    `  ${fn.name}: (${fn.params.map((p) => `${p.name}: ${p.tsType}`).join(", ")}): boolean => __holds(checks_${fn.name}(${argList(fn)})),`);
-
-  // Named types the wrapped signatures reference (params + returns) — import them
-  // from the core so the drop-in typechecks. Primitives carry no decl, so a token
-  // matching a module type-decl name is exactly a named type to import.
-  const declared = new Set(raw.typeDecls.map((d) => d.name));
-  const used = new Set<string>();
-  for (const fn of fns)
-    for (const t of [fn.returnType, ...fn.params.map((p) => p.tsType)])
-      for (const tok of t.match(/[A-Za-z_$][\w$]*/g) ?? []) if (declared.has(tok)) used.add(tok);
-  const typeImport = used.size ? `import type { ${[...used].sort().join(", ")} } from "./${base}";` : null;
+    `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(...args)),`);
 
   const header = [
     `/* eslint-disable */`,
@@ -220,7 +208,6 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `// PreconditionError on violation; \`can.*\` runs the same checks as booleans.`,
     ``,
     `import * as __core from "./${base}";`,
-    ...(typeImport ? [typeImport] : []),
     ``,
     `export class PreconditionError extends Error {`,
     `  readonly fn: string;`,
