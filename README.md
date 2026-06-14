@@ -2,7 +2,8 @@
 
 A [LemmaScript](https://lemmascript.com) plugin.
 
-`lsguard <file.ts>` generates `<file>.guarded.ts`, a drop-in for a verified core whose exported functions enforce their own `//@ requires` at runtime (throwing `PreconditionError`) before delegating, plus a `can.*` namespace of boolean predicates for render-time gating. Design: `DESIGN_RUNTIME_CONTRACTS.md`.
+`lsguard <file.ts>` generates `<file>.guarded.ts`, a drop-in for a verified core whose exported functions enforce their own `//@ requires` at runtime (throwing `PreconditionError`) before delegating, plus a `can.*` namespace of boolean predicates for render-time gating.
+[Design](DESIGN_RUNTIME_CONTRACTS.md).
 
 It is a downstream consumer of LemmaScript's frontend: it shells out to the public `lsc extract` for the Raw IR and imports the pure (ts-morph-free) `parseExpr`/IR types.
 Expects a sibling `../LemmaScript` checkout, or set `$LEMMASCRIPT`.
