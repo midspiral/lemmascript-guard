@@ -128,10 +128,10 @@ Shipped on eventab: `src/allocate.guarded.ts` (13 functions), typechecks, 12 cor
 Second study — **clear-split** (`src/logic/logic.guarded.ts`, 6 functions): a verified
 *reducer* rather than eventab's pure allocators. `step` is guarded by `inv(model)` (an
 in-module call to the exported invariant) and `computeBalance` by six relational length
-bounds; the React shell swaps to the drop-in and gates accept/reject on the verified
-`validAction` instead of re-stating `from !== to`. Browser-verified end-to-end
-(conservation holds; self-payment refused by the verified gate; no console errors) and an
-out-of-contract call throws `PreconditionError` (`computeBalance` length mismatch,
-`step` on a non-`inv` model). It is what surfaced the three generalizations above — eventab
-masked them by exporting every function and using only primitive types. As with eventab,
-the integration stays local while the generator is private.
+bounds. The frontend change is a **single one-line import swap** to the drop-in — the
+original control flow is untouched — so the runtime enforcement comes purely from the swap.
+Browser-verified end-to-end (conservation holds; no console errors) and an out-of-contract
+call throws `PreconditionError` (`computeBalance` length mismatch, `step` on a non-`inv`
+model). It is what surfaced the three generalizations above — eventab masked them by
+exporting every function and using only primitive types. As with eventab, the integration
+stays local while the generator is private.
