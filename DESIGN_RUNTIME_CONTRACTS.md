@@ -48,14 +48,19 @@ into casual logs). `clauseId` is a stable id so dashboards key on it, not phrasi
 
 ## What's generatable
 
-A clause is emittable iff every symbol it names is **TS-resident** — a
-comparison/arithmetic op, `.length`, `in` membership (map-key / seq-element /
-set, via the `__inOp` helper), a bounded `forall` (→ a witness scan), or a call
-to a TS function in the module (eventab's `sumTo`, `src/allocate.ts:33`).
-Clauses naming a ghost-only `.dfy` predicate or a quantifier with no recoverable
-bound have no TS body. The function is still emitted with its lowerable clauses
-checked, and the unenforceable clause is marked `// UNENFORCED` — never faked (a
-silent `true` would launder unchecked as checked). But an incomplete guard that
+A clause is emittable iff every symbol it names is **runtime-reachable from the
+drop-in**: a comparison or arithmetic op, `.length`, `in` membership (via
+`__inOp`), a bounded `forall` (a witness scan), or a predicate call routed by
+where it is defined — a same-module export through `__core`, or an import from
+another module re-imported by name. Anything else is unreachable: a ghost
+predicate that lives only in the `.dfy`/`.lean` translation, a real function left
+unexported or never imported into the verified file, or a quantifier with no
+recoverable bound.
+
+The unit skipped is the **clause**, not the function: the drop-in always
+re-exports every function, so an unreachable clause is replaced by a
+`// UNENFORCED` marker — never a silent `true` (which would launder unchecked as
+checked) — while the function's reachable clauses are still checked. But an incomplete guard that
 *looks* complete is the one thing worse than no guard, so the generator **barks**:
 a loud, itemized report of every unenforceable clause and a **non-zero exit**, so
 it fails a build rather than passing quietly. The only way to ship is to make the
@@ -105,8 +110,11 @@ companion predicate above so it stays faithful, not a hand-mirror.
 `lemmascript-guard` is a separate project — a LemmaScript plugin checked out beside
 `LemmaScript` and the verified cores. It consumes LemmaScript's public frontend and adds
 nothing *guard-specific* to it: `lsguard FILE` (`src/guard.ts`) gets the Raw IR from the
-sibling's public `lsc extract` (so it needs no ts-morph of its own) and imports the pure,
-ts-morph-free `parseExpr` + IR types. The emitter (`guard-command.ts`) re-parses each
+sibling's public `lsc extract` and imports the pure `parseExpr` + IR types. Routing a
+predicate symbol also needs the module's import/export surface, which the Raw IR omits — in
+brownfield mode (a file with any `//@ verify`) `extract` keeps only the verified slice,
+dropping imports and unverified helper exports — so the emitter reads that surface from the
+source with ts-morph (`src/surface.ts`). The emitter (`guard-command.ts`) re-parses each
 `//@ requires` string into a `RawExpr` and lowers it to executable TS (near 1:1, with
 `==>`/`<==>` rewrites, `in` → the `__inOp` helper, and `forall` → a witness scan over the
 `lo<=v && v<hi` range; non-TS-resident clauses marked `// UNENFORCED` and barked, exit 1).
@@ -161,16 +169,21 @@ stays local while the generator is private.
 
 ## Coverage
 
-A drop-in generates for all 50 verified cores across the 20 README studies, and all 45
-non-empty drop-ins typecheck. The generalizations that got there: exported-boundary wrapping,
-structural `Parameters<>`/`ReturnType<>` signatures, ordered short-circuit clauses (which also
-give union narrowing), signature reconstruction from `tsParams` (destructured, rest, and
-default params), and hoisting `arr[loopVar]` to a loop-body `const` so forall clauses can
-narrow it.
+A drop-in generates for all 52 verified cores across the 22 README studies. Where a study has
+a local typecheck gate, every generated file compiles clean — zero type errors, down from 28
+before predicate routing (22 from cross-module predicates, 6 from ghosts). The generalizations
+that got there: exported-boundary wrapping, structural `Parameters<>`/`ReturnType<>`
+signatures, ordered short-circuit clauses (which also give union narrowing), signature
+reconstruction from `tsParams` (destructured, rest, and default params), hoisting
+`arr[loopVar]` to a loop-body `const` so forall clauses can narrow it, and reading the
+import/export surface so a predicate from another module is checked through a named import
+while a truly unreachable one skips and barks.
 
 Two shapes carry no full contract:
 - **Empty guard** — brownfield in-place verification of non-exported helpers; nothing to wrap.
-- **Partial guard** — a clause naming a ghost `.dfy` predicate or a quantifier with no
-  recoverable bound has no TS body. The rest is still enforced, the clause is marked
-  `// UNENFORCED`, and the generator barks (non-zero exit) — so a partial guard is a loud,
-  acknowledged state, never a silent one. This is the genuine limit, now made un-ignorable.
+- **Partial guard** — a clause names a symbol the drop-in cannot reach: a ghost predicate in
+  the `.dfy`/`.lean` translation, a real function left unexported or never imported into the
+  verified file, or a quantifier with no recoverable bound. The reachable clauses are still
+  enforced; the unreachable one is marked `// UNENFORCED` and the generator barks (non-zero
+  exit) — a loud, acknowledged state, never silent. This is the genuine limit, now made
+  un-ignorable.
