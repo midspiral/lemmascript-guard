@@ -22,6 +22,10 @@ import * as path from "path";
 // so this cross-repo import pulls no toolchain internals — just the spec parser + IR types.
 import type { RawExpr, RawFunction, RawModule } from "../../LemmaScript/tools/src/rawir.js";
 import { parseExpr } from "../../LemmaScript/tools/src/specparser.js";
+// The module's import/export surface, read from the source with ts-morph — the Raw IR can't
+// supply it (brownfield `extract` prunes to the verified slice). Lets us route each spec symbol
+// to `__core.X` (same-module), a named import (cross-module), or skip+bark (genuine ghost).
+import { surface, normSpec, type ImportRef } from "./surface.js";
 
 class NotLowerable extends Error {}
 
@@ -32,7 +36,12 @@ interface Skip { fn: string; id: string; reason: string; src: string }
 
 const GLOBALS = new Set(["Math", "Number", "undefined"]);
 
-interface Ctx { params: Set<string>; bound: Set<string>; fns: Set<string>; hoist?: Map<string, string>; }
+interface Ctx {
+  params: Set<string>; bound: Set<string>; fns: Set<string>; hoist?: Map<string, string>;
+  imports: Map<string, ImportRef>;     // local binding → source import (read-only)
+  exports: Set<string>;                // the module's own exports (read-only)
+  usedImports: Map<string, ImportRef>; // mutated: imports a lowered clause actually referenced
+}
 
 // ── RawExpr → executable TS (throws NotLowerable on a non-TS-resident symbol) ──
 function lower(e: RawExpr, ctx: Ctx): string {
@@ -40,12 +49,15 @@ function lower(e: RawExpr, ctx: Ctx): string {
     case "num": return String(e.value);
     case "bool": return String(e.value);
     case "str": return JSON.stringify(e.value);
-    case "var":
+    case "var": {
       if (ctx.bound.has(e.name) || ctx.params.has(e.name) || GLOBALS.has(e.name)) return e.name;
-      // Any other name is a module export (a spec-helper predicate like `wellFormed`/`isAllowed`):
-      // reach it through the `import * as __core`. We don't track which exist — TypeScript validates
-      // `__core.X` at the typecheck gate, pinpointing a non-exported / ghost predicate precisely.
-      return `__core.${e.name}`;
+      // A spec-helper predicate (`wellFormed`, `isAllowed`, …). Route by where it actually lives:
+      const imp = ctx.imports.get(e.name);
+      if (imp && !imp.typeOnly) { ctx.usedImports.set(e.name, imp); return e.name; } // cross-module: re-import it
+      if (ctx.exports.has(e.name)) return `__core.${e.name}`;                         // same-module export
+      // Neither — a genuine ghost (a `.dfy`/`.lean`-only predicate). Can't reference it at runtime.
+      throw new NotLowerable(`unknown symbol '${e.name}' — not a local export or runtime import (ghost predicate)`);
+    }
     case "field": return `${lower(e.obj, ctx)}.${e.field}`;
     case "index": {
       const s = `${lower(e.obj, ctx)}[${lower(e.idx, ctx)}]`;
@@ -271,15 +283,39 @@ function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): { block: s
   return { block, skipped };
 }
 
+// Emit import statements for the cross-module predicates a clause referenced, grouped by module
+// (named imports merged, `.js`-normalized). Aliased imports keep `imported as local`.
+function emitCrossImports(used: Map<string, ImportRef>): string[] {
+  const named = new Map<string, string[]>();  // module → ["a", "b as c"]
+  const other: string[] = [];                 // namespace / default lines
+  for (const [local, ref] of used) {
+    const mod = normSpec(ref.module);
+    if (ref.kind === "named") {
+      const spec = ref.imported === local ? ref.imported : `${ref.imported} as ${local}`;
+      if (!named.has(mod)) named.set(mod, []);
+      named.get(mod)!.push(spec);
+    } else if (ref.kind === "namespace") other.push(`import * as ${local} from "${mod}";`);
+    else other.push(`import ${local} from "${mod}";`);
+  }
+  const lines = [...named.entries()].sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([mod, specs]) => `import { ${[...new Set(specs)].sort().join(", ")} } from "${mod}";`);
+  return [...lines, ...other.sort()];
+}
+
 export function runGuard(raw: RawModule, outPath: string): void {
   const base = path.basename(raw.file, ".ts");
   // Wrap only the export surface; unexported helpers stay raw (and aren't importable).
   const fns = raw.functions.filter((f) => f.exported);
   if (fns.length === 0) { console.log(`Skipped ${outPath} (no exported functions to guard)`); return; }
   const fnNames = new Set(fns.map((f) => f.name));
+  const surf = surface(raw.file);                       // module import/export surface (from source)
+  const usedImports = new Map<string, ImportRef>();     // cross-module predicates any clause referenced
 
   const perFn = fns.map((fn) => {
-    const ctx: Ctx = { params: new Set(fn.params.map((p) => p.name)), bound: new Set(), fns: fnNames };
+    const ctx: Ctx = {
+      params: new Set(fn.params.map((p) => p.name)), bound: new Set(), fns: fnNames,
+      imports: surf.imports, exports: surf.exports, usedImports,
+    };
     const binding = paramBinding(fn);
     return { fn, binding, ...emitFunction(fn, ctx, binding) };
   });
@@ -291,6 +327,8 @@ export function runGuard(raw: RawModule, outPath: string): void {
   const canEntries = perFn.map(({ fn, binding }) =>
     `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn, binding)})),`);
 
+  const crossImports = emitCrossImports(usedImports);  // named imports for cross-module predicates
+
   const header = [
     `/* eslint-disable */`,
     `// ${base}.guarded.ts — GENERATED by \`lsc guard\`. Do not edit.`,
@@ -298,6 +336,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `// PreconditionError on violation; \`can.*\` runs the same checks as booleans.`,
     ``,
     `import * as __core from "./${base}.js";`,  // explicit .js: required by NodeNext/node16, resolved to the .ts by bundler/tsx
+    ...crossImports,                            // a spec-helper imported from another module is re-imported by name
     ``,
     `export class PreconditionError extends Error {`,
     `  readonly fn: string;`,

@@ -1,8 +1,9 @@
 #!/usr/bin/env -S npx tsx
 // lsguard — generate a runtime-contract drop-in `<file>.guarded.ts` from a verified
 // LemmaScript core. Standalone front-end to the emitter (guard-command.ts): the Raw IR
-// comes from the sibling LemmaScript's public `lsc extract` CLI, so this repo pulls no
-// ts-morph of its own. LemmaScript is expected as a sibling checkout (or $LEMMASCRIPT).
+// comes from the sibling LemmaScript's public `lsc extract` CLI. The emitter additionally
+// reads the source's import/export surface with ts-morph (the IR is verification-pruned and
+// can't supply it). LemmaScript is expected as a sibling checkout (or $LEMMASCRIPT).
 
 import { execFileSync } from "child_process";
 import { existsSync } from "fs";
