@@ -286,6 +286,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
   const blocks = perFn.map((x) => x.block);
   const allSkipped = perFn.flatMap((x) => x.skipped);
   const usesIn = blocks.some((b) => b.includes("__inOp("));
+  const usesC = blocks.some((b) => b.includes("__C("));  // a file of clause-free functions never calls __C
 
   const canEntries = perFn.map(({ fn, binding }) =>
     `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn, binding)})),`);
@@ -296,7 +297,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `// Drop-in for ${base}.ts: each function checks its //@ requires and throws`,
     `// PreconditionError on violation; \`can.*\` runs the same checks as booleans.`,
     ``,
-    `import * as __core from "./${base}";`,
+    `import * as __core from "./${base}.js";`,  // explicit .js: required by NodeNext/node16, resolved to the .ts by bundler/tsx
     ``,
     `export class PreconditionError extends Error {`,
     `  readonly fn: string;`,
@@ -312,7 +313,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `}`,
     ``,
     `type __Check = { id: string; clause: string; ok: boolean; detail: () => unknown };`,
-    `const __C = (id: string, clause: string, ok: boolean, detail: () => unknown): __Check => ({ id, clause, ok, detail });`,
+    ...(usesC ? [`const __C = (id: string, clause: string, ok: boolean, detail: () => unknown): __Check => ({ id, clause, ok, detail });`] : []),
     `function __enforce<R>(fn: string, args: unknown[], checks: __Check[], call: () => R): R {`,
     `  for (const c of checks) if (!c.ok) throw new PreconditionError(fn, c.clause, c.id, args, c.detail());`,
     `  return call();`,
