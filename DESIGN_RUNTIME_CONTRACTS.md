@@ -49,12 +49,17 @@ into casual logs). `clauseId` is a stable id so dashboards key on it, not phrasi
 ## What's generatable
 
 A clause is emittable iff every symbol it names is **TS-resident** — a
-comparison/arithmetic op, `.length`, a bounded `forall` (→ `.every`), or a call
+comparison/arithmetic op, `.length`, `in` membership (map-key / seq-element /
+set, via the `__inOp` helper), a bounded `forall` (→ a witness scan), or a call
 to a TS function in the module (eventab's `sumTo`, `src/allocate.ts:33`).
-Clauses naming a ghost-only `.dfy` predicate or an unbounded quantifier have no
-TS body. The function is still emitted (the drop-in stays complete) with its
-lowerable clauses checked; each ghost clause is **skipped with a warning**,
-never faked — a silent `true` would launder unchecked as checked.
+Clauses naming a ghost-only `.dfy` predicate or a quantifier with no recoverable
+bound have no TS body. The function is still emitted with its lowerable clauses
+checked, and the unenforceable clause is marked `// UNENFORCED` — never faked (a
+silent `true` would launder unchecked as checked). But an incomplete guard that
+*looks* complete is the one thing worse than no guard, so the generator **barks**:
+a loud, itemized report of every unenforceable clause and a **non-zero exit**, so
+it fails a build rather than passing quietly. The only way to ship is to make the
+predicate TS-expressible or drop the `//@ requires` the guard can't keep.
 
 **Eventab has zero such clauses** — every `requires` is comparisons, `.length`,
 bounded `forall`, and `sumTo` — so its guarded core is *complete*. That is why
@@ -103,8 +108,9 @@ nothing *guard-specific* to it: `lsguard FILE` (`src/guard.ts`) gets the Raw IR 
 sibling's public `lsc extract` (so it needs no ts-morph of its own) and imports the pure,
 ts-morph-free `parseExpr` + IR types. The emitter (`guard-command.ts`) re-parses each
 `//@ requires` string into a `RawExpr` and lowers it to executable TS (near 1:1, with
-`==>`/`<==>` rewrites and `forall` → a witness scan over the `lo<=v && v<hi` range;
-non-TS-resident clauses skipped with a warning). A function's clauses are lowered **in
+`==>`/`<==>` rewrites, `in` → the `__inOp` helper, and `forall` → a witness scan over the
+`lo<=v && v<hi` range; non-TS-resident clauses marked `// UNENFORCED` and barked, exit 1).
+A function's clauses are lowered **in
 order** as short-circuiting checks — each is evaluated only once the earlier ones hold, and
 evaluation stops at the first failure (the same clause the guard throws on). This is the
 faithful runtime reading of a precondition conjunction, and it is the order Dafny already
@@ -162,8 +168,9 @@ give union narrowing), signature reconstruction from `tsParams` (destructured, r
 default params), and hoisting `arr[loopVar]` to a loop-body `const` so forall clauses can
 narrow it.
 
-Two shapes carry no contract, so are not gaps:
+Two shapes carry no full contract:
 - **Empty guard** — brownfield in-place verification of non-exported helpers; nothing to wrap.
-- **Partial guard** — a clause naming a ghost `.dfy` predicate or unbounded quantifier has no
-  TS body, so it is skipped (`// SKIPPED`, never faked) and the rest still enforced. This is
-  the one genuine limit.
+- **Partial guard** — a clause naming a ghost `.dfy` predicate or a quantifier with no
+  recoverable bound has no TS body. The rest is still enforced, the clause is marked
+  `// UNENFORCED`, and the generator barks (non-zero exit) — so a partial guard is a loud,
+  acknowledged state, never a silent one. This is the genuine limit, now made un-ignorable.

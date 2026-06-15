@@ -10,9 +10,10 @@
  * exposes the same per-clause checks as booleans for render-time gating.
  *
  * Clauses naming a symbol that is not TS-resident (a ghost `.dfy` predicate, an
- * unbounded quantifier) cannot be lowered — they are SKIPPED with a warning,
- * never faked. Internal core-to-core calls stay raw (`__core.*`); the proof
- * covers those.
+ * unbounded quantifier) cannot be lowered. They are marked `// UNENFORCED` and the
+ * generator BARKS — a loud, itemized report and a non-zero exit — so an incomplete
+ * guard can never pass quietly as complete; never faked. Internal core-to-core calls
+ * stay raw (`__core.*`); the proof covers those.
  */
 
 import { writeFileSync } from "fs";
@@ -23,6 +24,11 @@ import type { RawExpr, RawFunction, RawModule } from "../../LemmaScript/tools/sr
 import { parseExpr } from "../../LemmaScript/tools/src/specparser.js";
 
 class NotLowerable extends Error {}
+
+// A `//@ requires` clause the guard cannot lower to a runtime check — recorded, never
+// silently dropped: runGuard barks on these and exits non-zero (an incomplete guard
+// that looks complete is the one thing worse than no guard).
+interface Skip { fn: string; id: string; reason: string; src: string }
 
 const GLOBALS = new Set(["Math", "Number", "undefined"]);
 
@@ -52,7 +58,7 @@ function lower(e: RawExpr, ctx: Ctx): string {
       const l = () => lower(e.left, ctx), r = () => lower(e.right, ctx);
       if (e.op === "==>") return `(!(${l()}) || (${r()}))`;
       if (e.op === "<==>") return `((${l()}) === (${r()}))`;
-      if (e.op === "in") throw new NotLowerable("'in' membership not yet lowered");
+      if (e.op === "in") return `__inOp(${l()}, ${r()})`; // map-key / seq-element / set membership
       return `(${l()} ${e.op} ${r()})`;
     }
     case "forall":
@@ -171,9 +177,10 @@ function collectNotable(e: RawExpr, ctx: Ctx, out: Map<string, string>): void {
 // Clauses lower IN ORDER as short-circuiting statements (not one array literal) so a
 // failed clause stops evaluation and earlier clauses narrow types for later ones —
 // matching how Dafny assumes earlier `requires` when checking a later clause.
-function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<string> } {
+function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<string>; skipped: Skip[] } {
   const lines: string[] = [];
   const used = new Set<string>();  // params referenced by some clause's executable code
+  const skipped: Skip[] = [];
   const scan = (s: string) => { for (const m of s.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) used.add(m); };
   fn.requires.forEach((src, i) => {
     const id = `${fn.name}#${i}`;
@@ -202,11 +209,11 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<st
       lines.push(`  if (!${ok}) return __cs;`);
     } catch (err) {
       if (!(err instanceof NotLowerable)) throw err;
-      lines.push(`  // SKIPPED ${id} (${err.message}): ${src}`);
-      console.warn(`  warning: ${fn.name} — unlowerable clause skipped (${err.message}): ${src}`);
+      lines.push(`  // UNENFORCED ${id} (${err.message}): ${src}`);
+      skipped.push({ fn: fn.name, id, reason: err.message, src });
     }
   });
-  return { lines, used };
+  return { lines, used, skipped };
 }
 
 interface Binding { name: string; type: string; access: string; dflt?: string }
@@ -237,8 +244,8 @@ function callArgs(fn: RawFunction, binding: Binding[]): string {
   return binding.map((b) => b.access).join(", ");
 }
 
-function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): string {
-  const { lines, used } = buildChecks(fn, ctx);
+function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): { block: string; skipped: Skip[] } {
+  const { lines, used, skipped } = buildChecks(fn, ctx);
   const checksBody = [`  const __cs: __Check[] = [];`, ...lines, `  return __cs;`].join("\n");
   const usedAll = new Set(used);  // a param a sibling's default references is used, not underscored
   for (const b of binding) if (b.dflt) for (const m of b.dflt.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) usedAll.add(m);
@@ -250,7 +257,7 @@ function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): string {
   const typeDecls = [`type ${P} = Parameters<typeof __core.${fn.name}>;`];
   if (restAt >= 0)
     typeDecls.push(`type __Rest_${fn.name} = ${P} extends [${[...Array(restAt).fill("unknown"), "...infer __R"].join(", ")}] ? __R : never;`);
-  return [
+  const block = [
     ...typeDecls,
     `function checks_${fn.name}(${checksParams}): __Check[] {`,
     checksBody,
@@ -259,6 +266,7 @@ function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): string {
     `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(${callArgs(fn, binding)}), () => __core.${fn.name}(...args));`,
     `}`,
   ].join("\n");
+  return { block, skipped };
 }
 
 export function runGuard(raw: RawModule, outPath: string): void {
@@ -271,9 +279,11 @@ export function runGuard(raw: RawModule, outPath: string): void {
   const perFn = fns.map((fn) => {
     const ctx: Ctx = { params: new Set(fn.params.map((p) => p.name)), bound: new Set(), fns: fnNames };
     const binding = paramBinding(fn);
-    return { fn, binding, block: emitFunction(fn, ctx, binding) };
+    return { fn, binding, ...emitFunction(fn, ctx, binding) };
   });
   const blocks = perFn.map((x) => x.block);
+  const allSkipped = perFn.flatMap((x) => x.skipped);
+  const usesIn = blocks.some((b) => b.includes("__inOp("));
 
   const canEntries = perFn.map(({ fn, binding }) =>
     `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn, binding)})),`);
@@ -306,9 +316,21 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `  return call();`,
     `}`,
     `const __holds = (checks: __Check[]): boolean => checks.every((c) => c.ok);`,
+    ...(usesIn
+      ? [`const __inOp = (x: unknown, c: unknown): boolean => Array.isArray(c) ? c.includes(x) : c instanceof Set ? c.has(x) : c instanceof Map ? c.has(x) : (!!c && typeof c === "object") ? (x as PropertyKey) in c : false;`]
+      : []),
   ].join("\n");
 
   const text = [header, "", ...blocks, "", "export const can = {", ...canEntries, "};", ""].join("\n");
   writeFileSync(outPath, text);
   console.log(`Wrote ${outPath} (${fns.length} functions guarded)`);
+
+  // Bark on any clause the guard cannot enforce — never let an incomplete guard pass quietly.
+  if (allSkipped.length) {
+    console.error(`\n✗ GUARD INCOMPLETE — ${path.basename(outPath)}: ${allSkipped.length} clause(s) cannot be enforced at runtime.`);
+    console.error(`  These functions are NOT fully protected — a caller can violate them silently:`);
+    for (const s of allSkipped) console.error(`    ${s.fn} :: ${s.id}  (${s.reason})\n      ${s.src}`);
+    console.error(`  Make the predicate TS-expressible, or drop the //@ requires the guard cannot keep.`);
+    process.exitCode = 1;
+  }
 }
