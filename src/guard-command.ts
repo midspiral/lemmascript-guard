@@ -42,8 +42,10 @@ function lower(e: RawExpr, ctx: Ctx): string {
     case "str": return JSON.stringify(e.value);
     case "var":
       if (ctx.bound.has(e.name) || ctx.params.has(e.name) || GLOBALS.has(e.name)) return e.name;
-      if (ctx.fns.has(e.name)) return `__core.${e.name}`;
-      throw new NotLowerable(`unknown symbol '${e.name}' (not a param, bound var, or module function)`);
+      // Any other name is a module export (a spec-helper predicate like `wellFormed`/`isAllowed`):
+      // reach it through the `import * as __core`. We don't track which exist — TypeScript validates
+      // `__core.X` at the typecheck gate, pinpointing a non-exported / ghost predicate precisely.
+      return `__core.${e.name}`;
     case "field": return `${lower(e.obj, ctx)}.${e.field}`;
     case "index": {
       const s = `${lower(e.obj, ctx)}[${lower(e.idx, ctx)}]`;
