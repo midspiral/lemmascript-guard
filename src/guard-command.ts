@@ -55,8 +55,9 @@ function lower(e: RawExpr, ctx: Ctx): string {
       const imp = ctx.imports.get(e.name);
       if (imp && !imp.typeOnly) { ctx.usedImports.set(e.name, imp); return e.name; } // cross-module: re-import it
       if (ctx.exports.has(e.name)) return `__core.${e.name}`;                         // same-module export
-      // Neither — a genuine ghost (a `.dfy`/`.lean`-only predicate). Can't reference it at runtime.
-      throw new NotLowerable(`unknown symbol '${e.name}' — not a local export or runtime import (ghost predicate)`);
+      // Neither — unreachable from the drop-in: a `.dfy`-only ghost, or a real fn that's
+      // unexported / not imported here. Can't reference it at runtime, so skip + bark.
+      throw new NotLowerable(`unknown symbol '${e.name}' — not a module export or an import in this file`);
     }
     case "field": return `${lower(e.obj, ctx)}.${e.field}`;
     case "index": {
