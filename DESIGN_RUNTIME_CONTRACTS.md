@@ -50,9 +50,10 @@ into casual logs). `clauseId` is a stable id so dashboards key on it, not phrasi
 
 A clause is emittable iff every symbol it names is **runtime-reachable from the
 drop-in**: a comparison or arithmetic op, `.length`, `in` membership (via
-`__inOp`), a bounded `forall` (a witness scan), or a predicate call routed by
-where it is defined — a same-module export through `__core`, or an import from
-another module re-imported by name. Anything else is unreachable: a ghost
+`__inOp`), the `perm` spec builtin (via `perm`, a counting multiset-equality over a
+structural `__eq` — mirroring the resolver's `multiset(a)==multiset(b)`), a bounded
+`forall` (a witness scan), or a predicate call routed by where it is defined — a
+same-module export through `__core`, or an import from another module re-imported by name. Anything else is unreachable: a ghost
 predicate that lives only in the `.dfy`/`.lean` translation, a real function left
 unexported or never imported into the verified file, or a quantifier with no
 recoverable bound.
@@ -116,7 +117,8 @@ brownfield mode (a file with any `//@ verify`) `extract` keeps only the verified
 dropping imports and unverified helper exports — so the emitter reads that surface from the
 source with ts-morph (`src/surface.ts`). The emitter (`guard-command.ts`) re-parses each
 `//@ requires` string into a `RawExpr` and lowers it to executable TS (near 1:1, with
-`==>`/`<==>` rewrites, `in` → the `__inOp` helper, and `forall` → a witness scan over the
+`==>`/`<==>` rewrites, `in` → the `__inOp` helper, `perm` → the `perm` multiset-equality helper
+(`perm` is an ambient `GLOBALS` name backing it), and `forall` → a witness scan over the
 `lo<=v && v<hi` range; non-TS-resident clauses marked `// UNENFORCED` and barked, exit 1).
 A function's clauses are lowered **in
 order** as short-circuiting checks — each is evaluated only once the earlier ones hold, and
