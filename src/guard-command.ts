@@ -34,7 +34,7 @@ class NotLowerable extends Error {}
 // that looks complete is the one thing worse than no guard).
 interface Skip { fn: string; id: string; reason: string; src: string }
 
-const GLOBALS = new Set(["Math", "Number", "undefined"]);
+const GLOBALS = new Set(["Math", "Number", "undefined", "perm"]);
 
 interface Ctx {
   params: Set<string>; bound: Set<string>; fns: Set<string>; hoist?: Map<string, string>;
@@ -324,6 +324,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
   const allSkipped = perFn.flatMap((x) => x.skipped);
   const usesIn = blocks.some((b) => b.includes("__inOp("));
   const usesC = blocks.some((b) => b.includes("__C("));  // a file of clause-free functions never calls __C
+  const usesPerm = fns.some((f) => f.requires.some((r) => /\bperm\s*\(/.test(r)));
 
   const canEntries = perFn.map(({ fn, binding }) =>
     `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn, binding)})),`);
@@ -361,6 +362,12 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `const __holds = (checks: __Check[]): boolean => checks.every((c) => c.ok);`,
     ...(usesIn
       ? [`const __inOp = (x: unknown, c: unknown): boolean => Array.isArray(c) ? c.includes(x) : c instanceof Set ? c.has(x) : c instanceof Map ? c.has(x) : (!!c && typeof c === "object") ? (x as PropertyKey) in c : false;`]
+      : []),
+    ...(usesPerm
+      ? [
+        `const __eq = (a: unknown, b: unknown): boolean => { if (a === b) return true; if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false; if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => __eq(x, b[i])); const ak = Object.keys(a), bk = Object.keys(b); return ak.length === bk.length && ak.every((k) => k in b && __eq((a as any)[k], (b as any)[k])); };`,
+        `const perm = (a: unknown, b: unknown): boolean => { if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false; const count = (xs: unknown[], x: unknown): number => xs.reduce((n: number, y) => n + (__eq(x, y) ? 1 : 0), 0); return a.every((x) => count(a, x) === count(b, x)); };`,
+      ]
       : []),
   ].join("\n");
 
