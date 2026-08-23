@@ -132,17 +132,23 @@ git diff --exit-code -- '*.guarded.ts'
 The command itself fails on every `UNENFORCED` clause. The Git diff then proves
 the committed runtime boundary was generated from the current contracts.
 
-## Flagship case study
+## Case studies
+
+### ToolGate: effect admission
 
 [`midspiral/toolgate-lemmascript`](https://github.com/midspiral/toolgate-lemmascript)
 uses the guard as the admission boundary immediately before effectful agent
-tools. A verified state transition establishes fresh call IDs, per-tool limits,
-and total budget; the generated guard ensures an untrusted dispatcher can only
-enter that transition under its proven preconditions.
+tools. It demonstrates a stateful boundary with fresh call IDs, per-tool limits,
+total budget, hostile call streams, and pre-spend before `await`.
 
-ToolGate is intentionally larger than the tutorial: it demonstrates state
-custody, pre-spend before `await`, safe rejection mapping, hostile call streams,
-and CI drift enforcement.
+### Eventab: verified money in the browser
+
+The [`guard` branch of
+`midspiral/eventab-lemmascript`](https://github.com/midspiral/eventab-lemmascript/tree/guard)
+uses the guard between an untrusted React bill-splitting interface and its
+Dafny-verified money core. It demonstrates a broad functional boundary with 13
+guarded operations, nested quantifiers over money vectors, `can.*` previews,
+and a production browser build.
 
 ## Honest boundary
 
