@@ -5,7 +5,7 @@
  * prunes to the verified slice + its transitive deps: it carries no imports at all, and drops
  * any unverified spec-helper export. But the guard needs the *full* surface to classify each
  * symbol in a `//@ requires` — `__core.X` (a same-module export), a named import (cross-module),
- * or a genuine ghost (neither → skip + bark). So lsguard reads it itself, with ts-morph.
+ * or a genuine ghost (neither → skip + bark). So lemmascript-guard reads it itself, with ts-morph.
  *
  * Pure syntax: no type-checker, no sibling-file resolution. Just the import/export declarations.
  */

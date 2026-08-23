@@ -1,18 +1,63 @@
 {
   "name": "lemmascript-guard",
   "version": "0.1.0",
-  "private": true,
+  "description": "Generate fail-closed runtime guards from LemmaScript preconditions",
+  "keywords": [
+    "lemmascript",
+    "formal-verification",
+    "runtime-contracts",
+    "design-by-contract",
+    "preconditions",
+    "typescript",
+    "code-generation",
+    "verification"
+  ],
+  "license": "MIT",
+  "author": "midspiral <hello@midspiral.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/midspiral/lemmascript-guard.git"
+  },
+  "homepage": "https://github.com/midspiral/lemmascript-guard#readme",
+  "bugs": {
+    "url": "https://github.com/midspiral/lemmascript-guard/issues"
+  },
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "bin": {
-    "lsguard": "src/guard.ts"
+    "lemmascript-guard": "dist/guard.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "TUTORIAL.md",
+    "DESIGN_RUNTIME_CONTRACTS.md",
+    "LICENSE",
+    "check-guarded.sh"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "npm run typecheck && npm test",
+    "pretest": "npm run build",
+    "prepublishOnly": "npm run check && npm run test:package",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:package": "node --import tsx scripts/package-smoke.mts",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "ts-morph": "^25.0.1"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",
-    "ts-morph": "^25.0.1",
     "tsx": "^4.22.4",
     "typescript": "^5.7.0"
+  },
+  "peerDependencies": {
+    "lemmascript": ">=0.6.0 <0.7.0"
   }
 }

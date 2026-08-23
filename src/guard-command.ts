@@ -1,5 +1,5 @@
 /**
- * `lsc guard` — emit a drop-in `<file>.guarded.ts` that enforces each verified
+ * `lemmascript-guard` — emit a drop-in `<file>.guarded.ts` that enforces each verified
  * function's `//@ requires` at runtime.
  *
  * Backend-neutral (like `extract`/`info`): reads the Raw IR and re-parses each
@@ -18,10 +18,7 @@
 
 import { writeFileSync } from "fs";
 import * as path from "path";
-// Imported from the sibling LemmaScript checkout. `specparser` is pure (no ts-morph),
-// so this cross-repo import pulls no toolchain internals — just the spec parser + IR types.
-import type { RawExpr, RawFunction, RawModule } from "../../LemmaScript/tools/src/rawir.js";
-import { parseExpr } from "../../LemmaScript/tools/src/specparser.js";
+import type { ParseExpr, RawExpr, RawFunction, RawModule, RawTsParam } from "./rawir.js";
 // The module's import/export surface, read from the source with ts-morph — the Raw IR can't
 // supply it (brownfield `extract` prunes to the verified slice). Lets us route each spec symbol
 // to `__core.X` (same-module), a named import (cross-module), or skip+bark (genuine ghost).
@@ -123,6 +120,39 @@ function collectHoist(e: RawExpr, loopVar: string, ctx: Ctx, hoist: Map<string, 
   }
 }
 
+// Is `name` free in this expression? Quantifier/lambda binders shadow it. Range
+// expressions must not mention their own loop variable: emitting `i < i + 1`
+// as a JavaScript loop bound would not be a finite scan.
+function mentionsVar(e: RawExpr, name: string): boolean {
+  switch (e.kind) {
+    case "var": return e.name === name;
+    case "num": case "bigint": case "str": case "bool": case "result":
+    case "emptyCollection": case "havoc": return false;
+    case "field": return mentionsVar(e.obj, name);
+    case "index": return mentionsVar(e.obj, name) || mentionsVar(e.idx, name);
+    case "call": return mentionsVar(e.fn, name) || e.args.some((a) => mentionsVar(a, name));
+    case "unop": case "nonNull": return mentionsVar(e.expr, name);
+    case "conditional":
+      return mentionsVar(e.cond, name) || mentionsVar(e.then, name) || mentionsVar(e.else, name);
+    case "arrayLiteral": return e.elems.some((x) => mentionsVar(x, name));
+    case "record":
+      return (e.spread !== null && mentionsVar(e.spread, name))
+        || e.fields.some((f) => mentionsVar(f.value, name));
+    case "recordMerge": case "nullish":
+      return mentionsVar(e.kind === "recordMerge" ? e.base : e.left, name)
+        || mentionsVar(e.kind === "recordMerge" ? e.override : e.right, name);
+    case "optChain":
+      return mentionsVar(e.obj, name) || e.chain.some((step) =>
+        step.kind === "call" ? step.args.some((a) => mentionsVar(a, name))
+          : step.kind === "index" ? mentionsVar(step.idx, name) : false);
+    case "binop": return mentionsVar(e.left, name) || mentionsVar(e.right, name);
+    case "forall": case "exists": return e.var === name ? false : mentionsVar(e.body, name);
+    case "lambda":
+      if (e.params.some((p) => p.name === name) || Array.isArray(e.body)) return false;
+      return mentionsVar(e.body, name);
+  }
+}
+
 // Extract a sound finite iteration range [lo, ub) for the quantified var from a
 // `lo <= v && v < ub ==> P` antecedent. Both bounds must be found (or var is a
 // nat) — guessing would risk an unsound under-scan. Throws otherwise.
@@ -137,18 +167,33 @@ function quantRange(q: Extract<RawExpr, { kind: "forall" | "exists" }>, ctx: Ctx
 
   let upper: { ub: string; strict: boolean } | null = null;
   let lowerB: { expr: string; strict: boolean } | null = null;
+  let dependentUpper = false;
+  let dependentLower = false;
   for (const c of conj(q.body.left)) {
     if (c.kind !== "binop") continue;
-    if (isVar(c.left) && (c.op === "<" || c.op === "<=")) upper = { ub: lower(c.right, inner), strict: c.op === "<" };
-    else if (isVar(c.right) && (c.op === ">" || c.op === ">=")) upper = { ub: lower(c.left, inner), strict: c.op === ">" };
-    else if (isVar(c.right) && (c.op === "<" || c.op === "<=")) lowerB = { expr: lower(c.left, inner), strict: c.op === "<" };
-    else if (isVar(c.left) && (c.op === ">" || c.op === ">=")) lowerB = { expr: lower(c.right, inner), strict: c.op === ">" };
+    if (isVar(c.left) && (c.op === "<" || c.op === "<=")) {
+      if (mentionsVar(c.right, q.var)) dependentUpper = true;
+      else upper = { ub: lower(c.right, inner), strict: c.op === "<" };
+    } else if (isVar(c.right) && (c.op === ">" || c.op === ">=")) {
+      if (mentionsVar(c.left, q.var)) dependentUpper = true;
+      else upper = { ub: lower(c.left, inner), strict: c.op === ">" };
+    } else if (isVar(c.right) && (c.op === "<" || c.op === "<=")) {
+      if (mentionsVar(c.left, q.var)) dependentLower = true;
+      else lowerB = { expr: lower(c.left, inner), strict: c.op === "<" };
+    } else if (isVar(c.left) && (c.op === ">" || c.op === ">=")) {
+      if (mentionsVar(c.right, q.var)) dependentLower = true;
+      else lowerB = { expr: lower(c.right, inner), strict: c.op === ">" };
+    }
   }
-  if (!upper) throw new NotLowerable(`no upper bound found for '${q.var}'`);
+  if (!upper) throw new NotLowerable(dependentUpper
+    ? `upper bound for '${q.var}' depends on '${q.var}'`
+    : `no upper bound found for '${q.var}'`);
   let lo: string;
   if (lowerB) lo = lowerB.strict ? `(${lowerB.expr}) + 1` : lowerB.expr;
   else if (q.varType === "nat") lo = "0";
-  else throw new NotLowerable(`no lower bound found for '${q.var}'`);
+  else throw new NotLowerable(dependentLower
+    ? `lower bound for '${q.var}' depends on '${q.var}'`
+    : `no lower bound found for '${q.var}'`);
   return { lo, ubOp: upper.strict ? "<" : "<=", ub: upper.ub };
 }
 
@@ -192,7 +237,7 @@ function collectNotable(e: RawExpr, ctx: Ctx, out: Map<string, string>): void {
 // Clauses lower IN ORDER as short-circuiting statements (not one array literal) so a
 // failed clause stops evaluation and earlier clauses narrow types for later ones —
 // matching how Dafny assumes earlier `requires` when checking a later clause.
-function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<string>; skipped: Skip[] } {
+function buildChecks(fn: RawFunction, ctx: Ctx, parseExpr: ParseExpr): { lines: string[]; used: Set<string>; skipped: Skip[] } {
   const lines: string[] = [];
   const used = new Set<string>();  // params referenced by some clause's executable code
   const skipped: Skip[] = [];
@@ -209,8 +254,8 @@ function buildChecks(fn: RawFunction, ctx: Ctx): { lines: string[]; used: Set<st
         const { decls, body } = loopBody(ast.body, ast.var, inner);
         scan(lo); scan(ub); scan(decls); scan(body);
         const w = `__w${i}`;
-        lines.push(`  const ${w} = ((): number => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { ${decls}if (!(${body})) return ${ast.var}; } return -1; })();`);
-        lines.push(`  const ${ok} = (${w} === -1);`);
+        lines.push(`  const ${w} = ((): number | undefined => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { ${decls}if (!(${body})) return ${ast.var}; } return undefined; })();`);
+        lines.push(`  const ${ok} = (${w} === undefined);`);
         lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => ({ ${JSON.stringify(ast.var)}: ${w} })));`);
       } else {
         const okExpr = lower(ast, ctx);
@@ -237,7 +282,7 @@ interface Binding { name: string; type: string; access: string; dflt?: string }
 // default (emitted verbatim as a native checks_ default).
 function paramBinding(fn: RawFunction): Binding[] {
   const P = `__P_${fn.name}`;
-  const tsParams = fn.tsParams ?? fn.params.map((p) => ({ kind: "simple" as const, binds: [p.name] }));
+  const tsParams = fn.tsParams ?? fn.params.map((p): RawTsParam => ({ kind: "simple", binds: [p.name] }));
   const out: Binding[] = [];
   const bind = (tp: { defaults?: Record<string, string> }, name: string, type: string, access: string) => {
     const dflt = tp.defaults?.[name];
@@ -259,8 +304,8 @@ function callArgs(fn: RawFunction, binding: Binding[]): string {
   return binding.map((b) => b.access).join(", ");
 }
 
-function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): { block: string; skipped: Skip[] } {
-  const { lines, used, skipped } = buildChecks(fn, ctx);
+function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[], parseExpr: ParseExpr): { block: string; skipped: Skip[] } {
+  const { lines, used, skipped } = buildChecks(fn, ctx, parseExpr);
   const checksBody = [`  const __cs: __Check[] = [];`, ...lines, `  return __cs;`].join("\n");
   const usedAll = new Set(used);  // a param a sibling's default references is used, not underscored
   for (const b of binding) if (b.dflt) for (const m of b.dflt.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) usedAll.add(m);
@@ -270,8 +315,10 @@ function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[]): { block: s
     .join(", ");
   const restAt = (fn.tsParams ?? []).findIndex((tp) => tp.kind === "rest");
   const typeDecls = [`type ${P} = Parameters<typeof __core.${fn.name}>;`];
-  if (restAt >= 0)
-    typeDecls.push(`type __Rest_${fn.name} = ${P} extends [${[...Array(restAt).fill("unknown"), "...infer __R"].join(", ")}] ? __R : never;`);
+  if (restAt >= 0) {
+    typeDecls.push(`type __Drop_${fn.name}<__T extends unknown[], __N extends number, __Seen extends unknown[] = []> = __Seen["length"] extends __N ? __T : __T extends [unknown?, ...infer __Tail] ? __Drop_${fn.name}<__Tail, __N, [...__Seen, unknown]> : [];`);
+    typeDecls.push(`type __Rest_${fn.name} = __Drop_${fn.name}<${P}, ${restAt}>;`);
+  }
   const block = [
     ...typeDecls,
     `function checks_${fn.name}(${checksParams}): __Check[] {`,
@@ -303,11 +350,20 @@ function emitCrossImports(used: Map<string, ImportRef>): string[] {
   return [...lines, ...other.sort()];
 }
 
-export function runGuard(raw: RawModule, outPath: string): void {
+export function runGuard(raw: RawModule, outPath: string, parseExpr: ParseExpr): void {
   const base = path.basename(raw.file, ".ts");
   // Wrap only the export surface; unexported helpers stay raw (and aren't importable).
-  const fns = raw.functions.filter((f) => f.exported);
-  if (fns.length === 0) { console.log(`Skipped ${outPath} (no exported functions to guard)`); return; }
+  const exportedFns = raw.functions.filter((f) => f.exported);
+  if (exportedFns.length === 0) { console.log(`Skipped ${outPath} (no exported functions to guard)`); return; }
+  const signatureSkips: Skip[] = exportedFns
+    .filter((f) => f.typeParams.length > 0)
+    .map((f) => ({
+      fn: f.name,
+      id: `${f.name}#signature`,
+      reason: "generic function signatures are not preservable in 0.1",
+      src: `type parameters <${f.typeParams.join(", ")}>`,
+    }));
+  const fns = exportedFns.filter((f) => f.typeParams.length === 0);
   const fnNames = new Set(fns.map((f) => f.name));
   const surf = surface(raw.file);                       // module import/export surface (from source)
   const usedImports = new Map<string, ImportRef>();     // cross-module predicates any clause referenced
@@ -318,10 +374,11 @@ export function runGuard(raw: RawModule, outPath: string): void {
       imports: surf.imports, exports: surf.exports, usedImports,
     };
     const binding = paramBinding(fn);
-    return { fn, binding, ...emitFunction(fn, ctx, binding) };
+    return { fn, binding, ...emitFunction(fn, ctx, binding, parseExpr) };
   });
   const blocks = perFn.map((x) => x.block);
-  const allSkipped = perFn.flatMap((x) => x.skipped);
+  const signatureMarkers = signatureSkips.map((s) => `// UNENFORCED ${s.id} (${s.reason}): ${s.src}`);
+  const allSkipped = [...signatureSkips, ...perFn.flatMap((x) => x.skipped)];
   const usesIn = blocks.some((b) => b.includes("__inOp("));
   const usesC = blocks.some((b) => b.includes("__C("));  // a file of clause-free functions never calls __C
   const usesPerm = fns.some((f) => f.requires.some((r) => /\bperm\s*\(/.test(r)));
@@ -333,7 +390,7 @@ export function runGuard(raw: RawModule, outPath: string): void {
 
   const header = [
     `/* eslint-disable */`,
-    `// ${base}.guarded.ts — GENERATED by \`lsc guard\`. Do not edit.`,
+    `// ${base}.guarded.ts — GENERATED by \`lemmascript-guard\`. Do not edit.`,
     `// Drop-in for ${base}.ts: each function checks its //@ requires and throws`,
     `// PreconditionError on violation; \`can.*\` runs the same checks as booleans.`,
     ``,
@@ -350,6 +407,8 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `    super(\`precondition failed in \${fn}: \${clause}\`);`,
     `    this.name = "PreconditionError";`,
     `    this.fn = fn; this.clause = clause; this.clauseId = clauseId; this.args = args; this.detail = detail;`,
+    `    Object.defineProperty(this, "args", { enumerable: false });`,
+    `    Object.defineProperty(this, "detail", { enumerable: false });`,
     `  }`,
     `}`,
     ``,
@@ -361,26 +420,26 @@ export function runGuard(raw: RawModule, outPath: string): void {
     `}`,
     `const __holds = (checks: __Check[]): boolean => checks.every((c) => c.ok);`,
     ...(usesIn
-      ? [`const __inOp = (x: unknown, c: unknown): boolean => Array.isArray(c) ? c.includes(x) : c instanceof Set ? c.has(x) : c instanceof Map ? c.has(x) : (!!c && typeof c === "object") ? (x as PropertyKey) in c : false;`]
+      ? [`const __inOp = (x: unknown, c: unknown): boolean => Array.isArray(c) ? c.includes(x) : c instanceof Set ? c.has(x) : c instanceof Map ? c.has(x) : (!!c && typeof c === "object") ? Object.prototype.hasOwnProperty.call(c, x as PropertyKey) : false;`]
       : []),
     ...(usesPerm
       ? [
-        `const __eq = (a: unknown, b: unknown): boolean => { if (a === b) return true; if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false; if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => __eq(x, b[i])); const ak = Object.keys(a), bk = Object.keys(b); return ak.length === bk.length && ak.every((k) => k in b && __eq((a as any)[k], (b as any)[k])); };`,
+        `const __eq = (a: unknown, b: unknown): boolean => { if (a === b) return true; if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false; if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => __eq(x, b[i])); const ak = Object.keys(a), bk = Object.keys(b); return ak.length === bk.length && ak.every((k) => Object.prototype.hasOwnProperty.call(b, k) && __eq((a as any)[k], (b as any)[k])); };`,
         `const perm = (a: unknown, b: unknown): boolean => { if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false; const count = (xs: unknown[], x: unknown): number => xs.reduce((n: number, y) => n + (__eq(x, y) ? 1 : 0), 0); return a.every((x) => count(a, x) === count(b, x)); };`,
       ]
       : []),
   ].join("\n");
 
-  const text = [header, "", ...blocks, "", "export const can = {", ...canEntries, "};", ""].join("\n");
+  const text = [header, "", ...blocks, ...signatureMarkers, "", "export const can = {", ...canEntries, "};", ""].join("\n");
   writeFileSync(outPath, text);
   console.log(`Wrote ${outPath} (${fns.length} functions guarded)`);
 
-  // Bark on any clause the guard cannot enforce — never let an incomplete guard pass quietly.
+  // Bark on anything that prevents a complete protected boundary.
   if (allSkipped.length) {
-    console.error(`\n✗ GUARD INCOMPLETE — ${path.basename(outPath)}: ${allSkipped.length} clause(s) cannot be enforced at runtime.`);
-    console.error(`  These functions are NOT fully protected — a caller can violate them silently:`);
+    console.error(`\n✗ GUARD INCOMPLETE — ${path.basename(outPath)}: ${allSkipped.length} item(s) cannot form a complete runtime boundary.`);
+    console.error(`  Do not use this generated artifact:`);
     for (const s of allSkipped) console.error(`    ${s.fn} :: ${s.id}  (${s.reason})\n      ${s.src}`);
-    console.error(`  Make the predicate TS-expressible, or drop the //@ requires the guard cannot keep.`);
+    console.error(`  Make every item runtime-enforceable and signature-preserving before shipping.`);
     process.exitCode = 1;
   }
 }

@@ -1,31 +1,76 @@
-#!/usr/bin/env -S npx tsx
-// lsguard — generate a runtime-contract drop-in `<file>.guarded.ts` from a verified
-// LemmaScript core. Standalone front-end to the emitter (guard-command.ts): the Raw IR
-// comes from the sibling LemmaScript's public `lsc extract` CLI. The emitter additionally
-// reads the source's import/export surface with ts-morph (the IR is verification-pruned and
-// can't supply it). LemmaScript is expected as a sibling checkout (or $LEMMASCRIPT).
+#!/usr/bin/env node
+// lemmascript-guard — generate a runtime-contract drop-in `<file>.guarded.ts`
+// from a verified LemmaScript core.
 
-import { execFileSync } from "child_process";
-import { existsSync } from "fs";
-import * as path from "path";
-import { fileURLToPath } from "url";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runGuard } from "./guard-command.js";
-import type { RawModule } from "../../LemmaScript/tools/src/rawir.js";
+import type { ParseExpr, RawModule } from "./rawir.js";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const LS = process.env.LEMMASCRIPT ?? path.resolve(here, "../../LemmaScript");
-const LSC = path.join(LS, "tools", "src", "lsc.ts");
+interface LemmaScriptRuntime {
+  lscPath: string;
+  parserSpecifier: string;
+}
+
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
+}
+
+function installedRuntime(): LemmaScriptRuntime {
+  try {
+    return {
+      lscPath: fileURLToPath(import.meta.resolve("lemmascript/tools/dist/lsc.js")),
+      parserSpecifier: import.meta.resolve("lemmascript/tools/dist/specparser.js"),
+    };
+  } catch {
+    return fail("LemmaScript is not installed — install lemmascript alongside lemmascript-guard");
+  }
+}
+
+function checkoutRuntime(root: string): LemmaScriptRuntime {
+  const absRoot = path.resolve(root);
+  const lscPath = path.join(absRoot, "tools", "dist", "lsc.js");
+  const parserPath = path.join(absRoot, "tools", "dist", "specparser.js");
+  if (!existsSync(lscPath) || !existsSync(parserPath)) {
+    return fail(`built LemmaScript not found at ${absRoot} — run npm run build there`);
+  }
+  return { lscPath, parserSpecifier: pathToFileURL(parserPath).href };
+}
 
 const file = process.argv[2];
-if (!file) { console.error("usage: lsguard <file.ts>"); process.exit(1); }
-const abs = path.resolve(file);
-if (!existsSync(abs)) { console.error(`file not found: ${abs}`); process.exit(1); }
-if (!existsSync(LSC)) { console.error(`LemmaScript not found at ${LS} — set LEMMASCRIPT=<path>`); process.exit(1); }
+if (!file) fail("usage: lemmascript-guard <file.ts>");
 
-// Raw IR via LemmaScript's public extract command (JSON on stdout).
-const json = execFileSync("npx", ["--prefix", path.join(LS, "tools"), "tsx", LSC, "extract", abs],
-  { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-const raw = JSON.parse(json) as RawModule;
+const abs = path.resolve(file);
+if (!existsSync(abs)) fail(`file not found: ${abs}`);
+
+const runtime = process.env.LEMMASCRIPT
+  ? checkoutRuntime(process.env.LEMMASCRIPT)
+  : installedRuntime();
+
+let parseExpr: ParseExpr;
+try {
+  const parser = await import(runtime.parserSpecifier) as { parseExpr?: ParseExpr };
+  if (typeof parser.parseExpr !== "function") fail("installed LemmaScript does not export parseExpr");
+  parseExpr = parser.parseExpr;
+} catch (error) {
+  const detail = error instanceof Error ? error.message : String(error);
+  fail(`could not load the LemmaScript spec parser: ${detail}`);
+}
+
+let raw: RawModule;
+try {
+  const json = execFileSync(process.execPath, [runtime.lscPath, "extract", abs], {
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  raw = JSON.parse(json) as RawModule;
+} catch (error) {
+  const detail = error instanceof Error ? error.message : String(error);
+  fail(`LemmaScript extraction failed: ${detail}`);
+}
 
 const outPath = path.join(path.dirname(abs), `${path.basename(abs, ".ts")}.guarded.ts`);
-runGuard(raw, outPath);
+runGuard(raw, outPath, parseExpr);
