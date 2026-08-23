@@ -1,7 +1,7 @@
 {
   "name": "lemmascript-guard",
   "version": "0.1.0",
-  "description": "Generate fail-closed runtime guards from LemmaScript preconditions",
+  "description": "Generation of runtime contracts for LemmaScript",
   "keywords": [
     "lemmascript",
     "formal-verification",
