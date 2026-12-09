@@ -75,6 +75,10 @@ function lower(e: RawExpr, ctx: Ctx): string {
     }
     case "forall":
     case "exists": {
+      if (e.kind === "forall") {
+        const fast = tryLowerPairwiseForall(e, ctx, "bool");
+        if (fast !== null) return fast;
+      }
       const { lo, ubOp, ub } = quantRange(e, ctx);
       const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, e.var]) };
       const { decls, body } = loopBody(e.body, e.var, inner);
@@ -197,6 +201,253 @@ function quantRange(q: Extract<RawExpr, { kind: "forall" | "exists" }>, ctx: Ctx
   return { lo, ubOp: upper.strict ? "<" : "<=", ub: upper.ub };
 }
 
+// ── O(N) lowering for pairwise distinctness / disjointness nested `forall` ──
+// Recognizes two ubiquitous O(N^2) spec idioms and lowers them to O(N) Map/Set checks
+// with exact JS `!==` semantics (including NaN via `v === v`) and exact smallest-witness
+// parity with the nested loop:
+//   1. Distinctness:
+//      `forall(i, lo <= i < ub ==> forall(j, i < j < ub ==> f(i) !== f(j)))`
+//      or `forall(i, lo <= i < ub ==> forall(j, lo <= j < ub && i !== j ==> f(i) !== f(j)))`
+//      or `forall(i, lo <= i < ub ==> forall(j, lo <= j < ub ==> (i !== j ==> f(i) !== f(j))))`
+//   2. Disjointness:
+//      `forall(i, lo1 <= i < ub1 ==> forall(j, lo2 <= j < ub2 ==> f(i) !== g(j)))`
+//      (where lo2/ub2 do not mention i).
+// Any extra antecedent predicate or unsupported shape returns null and falls back to the
+// general nested loop so soundness is never compromised.
+
+function alphaEqual(a: RawExpr, v1: string | null, b: RawExpr, v2: string | null): boolean {
+  if (a.kind === "var") {
+    if (v1 !== null && a.name === v1) return b.kind === "var" && b.name === v2;
+    if (v2 !== null && b.kind === "var" && b.name === v2) return false;
+    return b.kind === "var" && a.name === b.name;
+  }
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "num": return a.value === (b as typeof a).value;
+    case "bigint": return a.value === (b as typeof a).value;
+    case "str": return a.value === (b as typeof a).value;
+    case "bool": return a.value === (b as typeof a).value;
+    case "result": return true;
+    case "unop": return a.op === (b as typeof a).op && alphaEqual(a.expr, v1, (b as typeof a).expr, v2);
+    case "binop":
+      return a.op === (b as typeof a).op
+        && alphaEqual(a.left, v1, (b as typeof a).left, v2)
+        && alphaEqual(a.right, v1, (b as typeof a).right, v2);
+    case "field":
+      return a.field === (b as typeof a).field && alphaEqual(a.obj, v1, (b as typeof a).obj, v2);
+    case "index":
+      return alphaEqual(a.obj, v1, (b as typeof a).obj, v2)
+        && alphaEqual(a.idx, v1, (b as typeof a).idx, v2);
+    case "call": {
+      const bc = b as typeof a;
+      return a.args.length === bc.args.length
+        && alphaEqual(a.fn, v1, bc.fn, v2)
+        && a.args.every((arg, k) => alphaEqual(arg, v1, bc.args[k], v2));
+    }
+    case "conditional": {
+      const bc = b as typeof a;
+      return alphaEqual(a.cond, v1, bc.cond, v2)
+        && alphaEqual(a.then, v1, bc.then, v2)
+        && alphaEqual(a.else, v1, bc.else, v2);
+    }
+    case "arrayLiteral": {
+      const ba = b as typeof a;
+      return a.elems.length === ba.elems.length
+        && a.elems.every((el, k) => alphaEqual(el, v1, ba.elems[k], v2));
+    }
+    default:
+      return false;
+  }
+}
+
+function exprEqual(a: RawExpr, b: RawExpr): boolean {
+  return alphaEqual(a, null, b, null);
+}
+
+function extractNeq(e: RawExpr): [RawExpr, RawExpr] | null {
+  if (e.kind === "binop" && e.op === "!==") return [e.left, e.right];
+  if (e.kind === "unop" && e.op === "!" && e.expr.kind === "binop" && e.expr.op === "===") {
+    return [e.expr.left, e.expr.right];
+  }
+  return null;
+}
+
+function isVarNeq(e: RawExpr, v1: string, v2: string): boolean {
+  const pair = extractNeq(e);
+  if (!pair) return false;
+  const [l, r] = pair;
+  return l.kind === "var" && r.kind === "var"
+    && ((l.name === v1 && r.name === v2) || (l.name === v2 && r.name === v1));
+}
+
+function isPlusOneOf(expr: RawExpr, strict: boolean, varName: string): boolean {
+  if (strict) return expr.kind === "var" && expr.name === varName;
+  if (expr.kind !== "binop" || expr.op !== "+") return false;
+  return (expr.left.kind === "var" && expr.left.name === varName && expr.right.kind === "num" && expr.right.value === 1)
+    || (expr.right.kind === "var" && expr.right.name === varName && expr.left.kind === "num" && expr.left.value === 1);
+}
+
+interface ExactRange {
+  loRaw: RawExpr;
+  loStrict: boolean;
+  lo: string;
+  ubRaw: RawExpr;
+  ubStrict: boolean;
+  ubOp: "<" | "<=";
+  ub: string;
+  extras: RawExpr[];
+}
+
+function extractExactRange(q: Extract<RawExpr, { kind: "forall" }>, ctx: Ctx): ExactRange | null {
+  if (q.body.kind !== "binop" || q.body.op !== "==>") return null;
+  const isVar = (x: RawExpr) => x.kind === "var" && x.name === q.var;
+  const conj = (e: RawExpr): RawExpr[] =>
+    e.kind === "binop" && e.op === "&&" ? [...conj(e.left), ...conj(e.right)] : [e];
+
+  let upper: { raw: RawExpr; strict: boolean } | null = null;
+  let lowerB: { raw: RawExpr; strict: boolean } | null = null;
+  const extras: RawExpr[] = [];
+
+  for (const c of conj(q.body.left)) {
+    if (c.kind === "binop") {
+      if (isVar(c.left) && (c.op === "<" || c.op === "<=")) {
+        if (mentionsVar(c.right, q.var) || upper !== null) return null;
+        upper = { raw: c.right, strict: c.op === "<" };
+        continue;
+      }
+      if (isVar(c.right) && (c.op === ">" || c.op === ">=")) {
+        if (mentionsVar(c.left, q.var) || upper !== null) return null;
+        upper = { raw: c.left, strict: c.op === ">" };
+        continue;
+      }
+      if (isVar(c.right) && (c.op === "<" || c.op === "<=")) {
+        if (mentionsVar(c.left, q.var) || lowerB !== null) return null;
+        lowerB = { raw: c.left, strict: c.op === "<" };
+        continue;
+      }
+      if (isVar(c.left) && (c.op === ">" || c.op === ">=")) {
+        if (mentionsVar(c.right, q.var) || lowerB !== null) return null;
+        lowerB = { raw: c.right, strict: c.op === ">" };
+        continue;
+      }
+    }
+    extras.push(c);
+  }
+
+  if (!upper) return null;
+  let loRaw: RawExpr;
+  let loStrict: boolean;
+  if (lowerB) {
+    loRaw = lowerB.raw;
+    loStrict = lowerB.strict;
+  } else if (q.varType === "nat") {
+    loRaw = { kind: "num", value: 0 };
+    loStrict = false;
+  } else {
+    return null;
+  }
+
+  const loStr = lower(loRaw, ctx);
+  const lo = loStrict ? `(${loStr}) + 1` : loStr;
+  const ub = lower(upper.raw, ctx);
+  return {
+    loRaw,
+    loStrict,
+    lo,
+    ubRaw: upper.raw,
+    ubStrict: upper.strict,
+    ubOp: upper.strict ? "<" : "<=",
+    ub,
+    extras,
+  };
+}
+
+function tryLowerPairwiseForall(
+  outer: Extract<RawExpr, { kind: "forall" }>,
+  ctx: Ctx,
+  mode: "witness" | "bool",
+): string | null {
+  if (outer.body.kind !== "binop" || outer.body.op !== "==>") return null;
+  const innerQ = outer.body.right;
+  if (innerQ.kind !== "forall" || innerQ.var === outer.var) return null;
+  if (innerQ.body.kind !== "binop" || innerQ.body.op !== "==>") return null;
+
+  const outerRange = extractExactRange(outer, ctx);
+  if (!outerRange || outerRange.extras.length > 0) return null;
+
+  const innerCtx: Ctx = { ...ctx, bound: new Set([...ctx.bound, outer.var]) };
+  const innerRange = extractExactRange(innerQ, innerCtx);
+  if (!innerRange) return null;
+
+  let consequent: RawExpr = innerQ.body.right;
+  let hasDistinctGuard = false;
+  if (innerRange.extras.length === 1 && isVarNeq(innerRange.extras[0], outer.var, innerQ.var)) {
+    hasDistinctGuard = true;
+  } else if (innerRange.extras.length > 0) {
+    return null;
+  }
+  if (!hasDistinctGuard && consequent.kind === "binop" && consequent.op === "==>"
+    && isVarNeq(consequent.left, outer.var, innerQ.var)) {
+    hasDistinctGuard = true;
+    consequent = consequent.right;
+  }
+
+  const neq = extractNeq(consequent);
+  if (!neq) return null;
+  const [lhs, rhs] = neq;
+
+  // Classify operands: one must avoid innerQ.var and the other must avoid outer.var.
+  let outerKey: RawExpr;
+  let innerKey: RawExpr;
+  if (!mentionsVar(lhs, innerQ.var) && !mentionsVar(rhs, outer.var)) {
+    outerKey = lhs;
+    innerKey = rhs;
+  } else if (!mentionsVar(lhs, outer.var) && !mentionsVar(rhs, innerQ.var)) {
+    outerKey = rhs;
+    innerKey = lhs;
+  } else {
+    return null;
+  }
+
+  const sameUpper = outerRange.ubStrict === innerRange.ubStrict && exprEqual(outerRange.ubRaw, innerRange.ubRaw);
+  const sameLower = outerRange.loStrict === innerRange.loStrict && exprEqual(outerRange.loRaw, innerRange.loRaw);
+
+  // Case 1: Pairwise distinctness on a single range `[lo, ub)` / `[lo, ub]`
+  const isTriangular = !hasDistinctGuard && sameUpper && isPlusOneOf(innerRange.loRaw, innerRange.loStrict, outer.var);
+  const isOffDiagonal = hasDistinctGuard && sameUpper && sameLower;
+  if ((isTriangular || isOffDiagonal) && alphaEqual(outerKey, outer.var, innerKey, innerQ.var)) {
+    const { decls, body: keyCode } = loopBody(outerKey, outer.var, innerCtx);
+    const lo = outerRange.lo;
+    const ub = outerRange.ub;
+    const ubOp = outerRange.ubOp;
+    if (mode === "witness") {
+      return `((): number | undefined => { const __lo = ${lo}, __ub = ${ub}; if (!((__lo + 1) ${ubOp} __ub)) return undefined; const __seen = new Map<unknown, number>(); let __min: number | undefined = undefined; for (let ${outer.var} = __lo; ${outer.var} ${ubOp} __ub; ${outer.var}++) { ${decls}const __v = ${keyCode}; if (__v === __v) { const __prev = __seen.get(__v); if (__prev !== undefined) { if (__min === undefined || __prev < __min) { __min = __prev; if (__min === __lo) return __min; } } else { __seen.set(__v, ${outer.var}); } } } return __min; })()`;
+    }
+    return `(() => { const __lo = ${lo}, __ub = ${ub}; if (!((__lo + 1) ${ubOp} __ub)) return true; const __seen = new Set<unknown>(); for (let ${outer.var} = __lo; ${outer.var} ${ubOp} __ub; ${outer.var}++) { ${decls}const __v = ${keyCode}; if (__v === __v) { if (__seen.has(__v)) return false; __seen.add(__v); } } return true; })()`;
+  }
+
+  // Case 2: Pairwise disjointness across two independent ranges
+  if (!hasDistinctGuard
+    && !mentionsVar(innerRange.loRaw, outer.var)
+    && !mentionsVar(innerRange.ubRaw, outer.var)) {
+    const innerOnlyCtx: Ctx = { ...ctx, bound: new Set([...ctx.bound, innerQ.var]) };
+    const { decls: outerDecls, body: outerKeyCode } = loopBody(outerKey, outer.var, innerCtx);
+    const { decls: innerDecls, body: innerKeyCode } = loopBody(innerKey, innerQ.var, innerOnlyCtx);
+    const lo1 = outerRange.lo;
+    const ub1 = outerRange.ub;
+    const ubOp1 = outerRange.ubOp;
+    const lo2 = innerRange.lo;
+    const ub2 = innerRange.ub;
+    const ubOp2 = innerRange.ubOp;
+    if (mode === "witness") {
+      return `((): number | undefined => { const __lo1 = ${lo1}, __ub1 = ${ub1}, __lo2 = ${lo2}, __ub2 = ${ub2}; if (!(__lo1 ${ubOp1} __ub1) || !(__lo2 ${ubOp2} __ub2)) return undefined; const __s = new Set<unknown>(); for (let ${innerQ.var} = __lo2; ${innerQ.var} ${ubOp2} __ub2; ${innerQ.var}++) { ${innerDecls}const __v = ${innerKeyCode}; if (__v === __v) __s.add(__v); } for (let ${outer.var} = __lo1; ${outer.var} ${ubOp1} __ub1; ${outer.var}++) { ${outerDecls}const __v = ${outerKeyCode}; if (__v === __v && __s.has(__v)) return ${outer.var}; } return undefined; })()`;
+    }
+    return `(() => { const __lo1 = ${lo1}, __ub1 = ${ub1}, __lo2 = ${lo2}, __ub2 = ${ub2}; if (!(__lo1 ${ubOp1} __ub1) || !(__lo2 ${ubOp2} __ub2)) return true; const __s = new Set<unknown>(); for (let ${innerQ.var} = __lo2; ${innerQ.var} ${ubOp2} __ub2; ${innerQ.var}++) { ${innerDecls}const __v = ${innerKeyCode}; if (__v === __v) __s.add(__v); } for (let ${outer.var} = __lo1; ${outer.var} ${ubOp1} __ub1; ${outer.var}++) { ${outerDecls}const __v = ${outerKeyCode}; if (__v === __v && __s.has(__v)) return false; } return true; })()`;
+  }
+
+  return null;
+}
+
 // ── human-readable label for a sub-expression (spec text, bare names) ──
 function render(e: RawExpr): string {
   switch (e.kind) {
@@ -249,12 +500,18 @@ function buildChecks(fn: RawFunction, ctx: Ctx, parseExpr: ParseExpr): { lines: 
       const ast = parseExpr(src);
       const clauseLit = JSON.stringify(src);
       if (ast.kind === "forall") {
-        const { lo, ubOp, ub } = quantRange(ast, ctx);
-        const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, ast.var]) };
-        const { decls, body } = loopBody(ast.body, ast.var, inner);
-        scan(lo); scan(ub); scan(decls); scan(body);
         const w = `__w${i}`;
-        lines.push(`  const ${w} = ((): number | undefined => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { ${decls}if (!(${body})) return ${ast.var}; } return undefined; })();`);
+        const fast = tryLowerPairwiseForall(ast, ctx, "witness");
+        if (fast !== null) {
+          scan(fast);
+          lines.push(`  const ${w} = ${fast};`);
+        } else {
+          const { lo, ubOp, ub } = quantRange(ast, ctx);
+          const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, ast.var]) };
+          const { decls, body } = loopBody(ast.body, ast.var, inner);
+          scan(lo); scan(ub); scan(decls); scan(body);
+          lines.push(`  const ${w} = ((): number | undefined => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { ${decls}if (!(${body})) return ${ast.var}; } return undefined; })();`);
+        }
         lines.push(`  const ${ok} = (${w} === undefined);`);
         lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => ({ ${JSON.stringify(ast.var)}: ${w} })));`);
       } else {

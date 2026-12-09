@@ -208,6 +208,11 @@ One guarded call evaluates each reached precondition once and then executes the
 core. A preview followed by the operation evaluates the checks twice by design.
 Bounded quantifiers have runtime proportional to the recovered range, so
 applications remain responsible for choosing operationally reasonable bounds.
+Nested pairwise distinctness (`forall i < j: f(i) !== f(j)` or `i !== j ==> f(i) !== f(j)`)
+and pairwise disjointness (`forall i, j: f(i) !== g(j)`) over unfiltered ranges
+are lowered automatically to `O(N)` / `O(N + M)` `Map`/`Set` checks while
+preserving exact JavaScript `!==` semantics (including `NaN`) and smallest-witness
+reporting.
 
 ## Trust boundary
 
