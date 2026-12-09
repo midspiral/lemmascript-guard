@@ -118,7 +118,7 @@ test("pairwise distinctness forall lowers to O(N) Map check with exact smallest 
     async ({ core, guarded }) => {
       runGuard({ file: core, functions: [fnTri, fnOff] }, guarded, parseExpr);
       const emitted = readFileSync(guarded, "utf8");
-      assert.match(emitted, /new Map<unknown, number>\(\)/);
+      assert.match(emitted, /__distinct\(/);
       assert.doesNotMatch(emitted, /for \(let j =/);
 
       const mod = await import(`${pathToFileURL(guarded).href}?case=pairwise-distinct`) as {
@@ -213,7 +213,7 @@ test("pairwise disjointness forall lowers to O(N+M) Set check and filtered antec
     async ({ core, guarded }) => {
       runGuard({ file: core, functions: [fnDisj, fnFilt] }, guarded, parseExpr);
       const emitted = readFileSync(guarded, "utf8");
-      assert.match(emitted, /new Set<unknown>\(\)/);
+      assert.match(emitted, /__disjoint\(/);
 
       const mod = await import(`${pathToFileURL(guarded).href}?case=pairwise-disjoint`) as {
         disjoint(xs: unknown[], ys: unknown[]): number;

@@ -23,6 +23,7 @@ import type { ParseExpr, RawExpr, RawFunction, RawModule, RawTsParam } from "./r
 // supply it (brownfield `extract` prunes to the verified slice). Lets us route each spec symbol
 // to `__core.X` (same-module), a named import (cross-module), or skip+bark (genuine ghost).
 import { surface, normSpec, type ImportRef } from "./surface.js";
+import { matchPairwiseForall, parseQuantRange, type ParsedRange } from "./pairwise.js";
 
 class NotLowerable extends Error {}
 
@@ -38,6 +39,36 @@ interface Ctx {
   imports: Map<string, ImportRef>;     // local binding → source import (read-only)
   exports: Set<string>;                // the module's own exports (read-only)
   usedImports: Map<string, ImportRef>; // mutated: imports a lowered clause actually referenced
+}
+
+function rangeBounds(r: ParsedRange, ctx: Ctx): { lo: string; hi: string; ubOp: "<" | "<="; ub: string } {
+  const loExpr = lower(r.loRaw, ctx);
+  const lo = r.loStrict ? `(${loExpr}) + 1` : loExpr;
+  const ub = lower(r.ubRaw, ctx);
+  const hi = r.ubStrict ? ub : `(${ub}) + 1`;
+  return { lo, hi, ubOp: r.ubStrict ? "<" : "<=", ub };
+}
+
+function keyLambda(varName: string, keyExpr: RawExpr, ctx: Ctx): string {
+  const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, varName]) };
+  if (keyExpr.kind === "conditional" || keyExpr.kind === "binop") {
+    const { decls, body } = loopBody(keyExpr, varName, inner);
+    if (decls) return `(${varName}) => { ${decls}return ${body}; }`;
+    return `(${varName}) => ${body}`;
+  }
+  return `(${varName}) => ${lower(keyExpr, inner)}`;
+}
+
+function lowerPairwiseWitness(q: Extract<RawExpr, { kind: "forall" }>, ctx: Ctx): string | null {
+  const m = matchPairwiseForall(q);
+  if (!m) return null;
+  if (m.kind === "distinct") {
+    const { lo, hi } = rangeBounds(m.range, ctx);
+    return `__distinct(${lo}, ${hi}, ${keyLambda(m.varName, m.key, ctx)})`;
+  }
+  const r1 = rangeBounds(m.outerRange, ctx);
+  const r2 = rangeBounds(m.innerRange, ctx);
+  return `__disjoint(${r1.lo}, ${r1.hi}, ${keyLambda(m.outerVar, m.outerKey, ctx)}, ${r2.lo}, ${r2.hi}, ${keyLambda(m.innerVar, m.innerKey, ctx)})`;
 }
 
 // ── RawExpr → executable TS (throws NotLowerable on a non-TS-resident symbol) ──
@@ -76,8 +107,8 @@ function lower(e: RawExpr, ctx: Ctx): string {
     case "forall":
     case "exists": {
       if (e.kind === "forall") {
-        const fast = tryLowerPairwiseForall(e, ctx, "bool");
-        if (fast !== null) return fast;
+        const fast = lowerPairwiseWitness(e, ctx);
+        if (fast !== null) return `(${fast} === undefined)`;
       }
       const { lo, ubOp, ub } = quantRange(e, ctx);
       const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, e.var]) };
@@ -124,328 +155,16 @@ function collectHoist(e: RawExpr, loopVar: string, ctx: Ctx, hoist: Map<string, 
   }
 }
 
-// Is `name` free in this expression? Quantifier/lambda binders shadow it. Range
-// expressions must not mention their own loop variable: emitting `i < i + 1`
-// as a JavaScript loop bound would not be a finite scan.
-function mentionsVar(e: RawExpr, name: string): boolean {
-  switch (e.kind) {
-    case "var": return e.name === name;
-    case "num": case "bigint": case "str": case "bool": case "result":
-    case "emptyCollection": case "havoc": return false;
-    case "field": return mentionsVar(e.obj, name);
-    case "index": return mentionsVar(e.obj, name) || mentionsVar(e.idx, name);
-    case "call": return mentionsVar(e.fn, name) || e.args.some((a) => mentionsVar(a, name));
-    case "unop": case "nonNull": return mentionsVar(e.expr, name);
-    case "conditional":
-      return mentionsVar(e.cond, name) || mentionsVar(e.then, name) || mentionsVar(e.else, name);
-    case "arrayLiteral": return e.elems.some((x) => mentionsVar(x, name));
-    case "record":
-      return (e.spread !== null && mentionsVar(e.spread, name))
-        || e.fields.some((f) => mentionsVar(f.value, name));
-    case "recordMerge": case "nullish":
-      return mentionsVar(e.kind === "recordMerge" ? e.base : e.left, name)
-        || mentionsVar(e.kind === "recordMerge" ? e.override : e.right, name);
-    case "optChain":
-      return mentionsVar(e.obj, name) || e.chain.some((step) =>
-        step.kind === "call" ? step.args.some((a) => mentionsVar(a, name))
-          : step.kind === "index" ? mentionsVar(step.idx, name) : false);
-    case "binop": return mentionsVar(e.left, name) || mentionsVar(e.right, name);
-    case "forall": case "exists": return e.var === name ? false : mentionsVar(e.body, name);
-    case "lambda":
-      if (e.params.some((p) => p.name === name) || Array.isArray(e.body)) return false;
-      return mentionsVar(e.body, name);
-  }
-}
-
 // Extract a sound finite iteration range [lo, ub) for the quantified var from a
 // `lo <= v && v < ub ==> P` antecedent. Both bounds must be found (or var is a
 // nat) — guessing would risk an unsound under-scan. Throws otherwise.
 function quantRange(q: Extract<RawExpr, { kind: "forall" | "exists" }>, ctx: Ctx):
   { lo: string; ubOp: string; ub: string } {
-  if (q.body.kind !== "binop" || q.body.op !== "==>")
-    throw new NotLowerable(`quantifier over '${q.var}' has no bounding antecedent`);
+  const parsed = parseQuantRange(q);
+  if (!parsed.ok) throw new NotLowerable(parsed.reason);
   const inner: Ctx = { ...ctx, bound: new Set([...ctx.bound, q.var]) };
-  const isVar = (x: RawExpr) => x.kind === "var" && x.name === q.var;
-  const conj = (e: RawExpr): RawExpr[] =>
-    e.kind === "binop" && e.op === "&&" ? [...conj(e.left), ...conj(e.right)] : [e];
-
-  let upper: { ub: string; strict: boolean } | null = null;
-  let lowerB: { expr: string; strict: boolean } | null = null;
-  let dependentUpper = false;
-  let dependentLower = false;
-  for (const c of conj(q.body.left)) {
-    if (c.kind !== "binop") continue;
-    if (isVar(c.left) && (c.op === "<" || c.op === "<=")) {
-      if (mentionsVar(c.right, q.var)) dependentUpper = true;
-      else upper = { ub: lower(c.right, inner), strict: c.op === "<" };
-    } else if (isVar(c.right) && (c.op === ">" || c.op === ">=")) {
-      if (mentionsVar(c.left, q.var)) dependentUpper = true;
-      else upper = { ub: lower(c.left, inner), strict: c.op === ">" };
-    } else if (isVar(c.right) && (c.op === "<" || c.op === "<=")) {
-      if (mentionsVar(c.left, q.var)) dependentLower = true;
-      else lowerB = { expr: lower(c.left, inner), strict: c.op === "<" };
-    } else if (isVar(c.left) && (c.op === ">" || c.op === ">=")) {
-      if (mentionsVar(c.right, q.var)) dependentLower = true;
-      else lowerB = { expr: lower(c.right, inner), strict: c.op === ">" };
-    }
-  }
-  if (!upper) throw new NotLowerable(dependentUpper
-    ? `upper bound for '${q.var}' depends on '${q.var}'`
-    : `no upper bound found for '${q.var}'`);
-  let lo: string;
-  if (lowerB) lo = lowerB.strict ? `(${lowerB.expr}) + 1` : lowerB.expr;
-  else if (q.varType === "nat") lo = "0";
-  else throw new NotLowerable(dependentLower
-    ? `lower bound for '${q.var}' depends on '${q.var}'`
-    : `no lower bound found for '${q.var}'`);
-  return { lo, ubOp: upper.strict ? "<" : "<=", ub: upper.ub };
-}
-
-// ── O(N) lowering for pairwise distinctness / disjointness nested `forall` ──
-// Recognizes two ubiquitous O(N^2) spec idioms and lowers them to O(N) Map/Set checks
-// with exact JS `!==` semantics (including NaN via `v === v`) and exact smallest-witness
-// parity with the nested loop:
-//   1. Distinctness:
-//      `forall(i, lo <= i < ub ==> forall(j, i < j < ub ==> f(i) !== f(j)))`
-//      or `forall(i, lo <= i < ub ==> forall(j, lo <= j < ub && i !== j ==> f(i) !== f(j)))`
-//      or `forall(i, lo <= i < ub ==> forall(j, lo <= j < ub ==> (i !== j ==> f(i) !== f(j))))`
-//   2. Disjointness:
-//      `forall(i, lo1 <= i < ub1 ==> forall(j, lo2 <= j < ub2 ==> f(i) !== g(j)))`
-//      (where lo2/ub2 do not mention i).
-// Any extra antecedent predicate or unsupported shape returns null and falls back to the
-// general nested loop so soundness is never compromised.
-
-function alphaEqual(a: RawExpr, v1: string | null, b: RawExpr, v2: string | null): boolean {
-  if (a.kind === "var") {
-    if (v1 !== null && a.name === v1) return b.kind === "var" && b.name === v2;
-    if (v2 !== null && b.kind === "var" && b.name === v2) return false;
-    return b.kind === "var" && a.name === b.name;
-  }
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "num": return a.value === (b as typeof a).value;
-    case "bigint": return a.value === (b as typeof a).value;
-    case "str": return a.value === (b as typeof a).value;
-    case "bool": return a.value === (b as typeof a).value;
-    case "result": return true;
-    case "unop": return a.op === (b as typeof a).op && alphaEqual(a.expr, v1, (b as typeof a).expr, v2);
-    case "binop":
-      return a.op === (b as typeof a).op
-        && alphaEqual(a.left, v1, (b as typeof a).left, v2)
-        && alphaEqual(a.right, v1, (b as typeof a).right, v2);
-    case "field":
-      return a.field === (b as typeof a).field && alphaEqual(a.obj, v1, (b as typeof a).obj, v2);
-    case "index":
-      return alphaEqual(a.obj, v1, (b as typeof a).obj, v2)
-        && alphaEqual(a.idx, v1, (b as typeof a).idx, v2);
-    case "call": {
-      const bc = b as typeof a;
-      return a.args.length === bc.args.length
-        && alphaEqual(a.fn, v1, bc.fn, v2)
-        && a.args.every((arg, k) => alphaEqual(arg, v1, bc.args[k], v2));
-    }
-    case "conditional": {
-      const bc = b as typeof a;
-      return alphaEqual(a.cond, v1, bc.cond, v2)
-        && alphaEqual(a.then, v1, bc.then, v2)
-        && alphaEqual(a.else, v1, bc.else, v2);
-    }
-    case "arrayLiteral": {
-      const ba = b as typeof a;
-      return a.elems.length === ba.elems.length
-        && a.elems.every((el, k) => alphaEqual(el, v1, ba.elems[k], v2));
-    }
-    default:
-      return false;
-  }
-}
-
-function exprEqual(a: RawExpr, b: RawExpr): boolean {
-  return alphaEqual(a, null, b, null);
-}
-
-function extractNeq(e: RawExpr): [RawExpr, RawExpr] | null {
-  if (e.kind === "binop" && e.op === "!==") return [e.left, e.right];
-  if (e.kind === "unop" && e.op === "!" && e.expr.kind === "binop" && e.expr.op === "===") {
-    return [e.expr.left, e.expr.right];
-  }
-  return null;
-}
-
-function isVarNeq(e: RawExpr, v1: string, v2: string): boolean {
-  const pair = extractNeq(e);
-  if (!pair) return false;
-  const [l, r] = pair;
-  return l.kind === "var" && r.kind === "var"
-    && ((l.name === v1 && r.name === v2) || (l.name === v2 && r.name === v1));
-}
-
-function isPlusOneOf(expr: RawExpr, strict: boolean, varName: string): boolean {
-  if (strict) return expr.kind === "var" && expr.name === varName;
-  if (expr.kind !== "binop" || expr.op !== "+") return false;
-  return (expr.left.kind === "var" && expr.left.name === varName && expr.right.kind === "num" && expr.right.value === 1)
-    || (expr.right.kind === "var" && expr.right.name === varName && expr.left.kind === "num" && expr.left.value === 1);
-}
-
-interface ExactRange {
-  loRaw: RawExpr;
-  loStrict: boolean;
-  lo: string;
-  ubRaw: RawExpr;
-  ubStrict: boolean;
-  ubOp: "<" | "<=";
-  ub: string;
-  extras: RawExpr[];
-}
-
-function extractExactRange(q: Extract<RawExpr, { kind: "forall" }>, ctx: Ctx): ExactRange | null {
-  if (q.body.kind !== "binop" || q.body.op !== "==>") return null;
-  const isVar = (x: RawExpr) => x.kind === "var" && x.name === q.var;
-  const conj = (e: RawExpr): RawExpr[] =>
-    e.kind === "binop" && e.op === "&&" ? [...conj(e.left), ...conj(e.right)] : [e];
-
-  let upper: { raw: RawExpr; strict: boolean } | null = null;
-  let lowerB: { raw: RawExpr; strict: boolean } | null = null;
-  const extras: RawExpr[] = [];
-
-  for (const c of conj(q.body.left)) {
-    if (c.kind === "binop") {
-      if (isVar(c.left) && (c.op === "<" || c.op === "<=")) {
-        if (mentionsVar(c.right, q.var) || upper !== null) return null;
-        upper = { raw: c.right, strict: c.op === "<" };
-        continue;
-      }
-      if (isVar(c.right) && (c.op === ">" || c.op === ">=")) {
-        if (mentionsVar(c.left, q.var) || upper !== null) return null;
-        upper = { raw: c.left, strict: c.op === ">" };
-        continue;
-      }
-      if (isVar(c.right) && (c.op === "<" || c.op === "<=")) {
-        if (mentionsVar(c.left, q.var) || lowerB !== null) return null;
-        lowerB = { raw: c.left, strict: c.op === "<" };
-        continue;
-      }
-      if (isVar(c.left) && (c.op === ">" || c.op === ">=")) {
-        if (mentionsVar(c.right, q.var) || lowerB !== null) return null;
-        lowerB = { raw: c.right, strict: c.op === ">" };
-        continue;
-      }
-    }
-    extras.push(c);
-  }
-
-  if (!upper) return null;
-  let loRaw: RawExpr;
-  let loStrict: boolean;
-  if (lowerB) {
-    loRaw = lowerB.raw;
-    loStrict = lowerB.strict;
-  } else if (q.varType === "nat") {
-    loRaw = { kind: "num", value: 0 };
-    loStrict = false;
-  } else {
-    return null;
-  }
-
-  const loStr = lower(loRaw, ctx);
-  const lo = loStrict ? `(${loStr}) + 1` : loStr;
-  const ub = lower(upper.raw, ctx);
-  return {
-    loRaw,
-    loStrict,
-    lo,
-    ubRaw: upper.raw,
-    ubStrict: upper.strict,
-    ubOp: upper.strict ? "<" : "<=",
-    ub,
-    extras,
-  };
-}
-
-function tryLowerPairwiseForall(
-  outer: Extract<RawExpr, { kind: "forall" }>,
-  ctx: Ctx,
-  mode: "witness" | "bool",
-): string | null {
-  if (outer.body.kind !== "binop" || outer.body.op !== "==>") return null;
-  const innerQ = outer.body.right;
-  if (innerQ.kind !== "forall" || innerQ.var === outer.var) return null;
-  if (innerQ.body.kind !== "binop" || innerQ.body.op !== "==>") return null;
-
-  const outerRange = extractExactRange(outer, ctx);
-  if (!outerRange || outerRange.extras.length > 0) return null;
-
-  const innerCtx: Ctx = { ...ctx, bound: new Set([...ctx.bound, outer.var]) };
-  const innerRange = extractExactRange(innerQ, innerCtx);
-  if (!innerRange) return null;
-
-  let consequent: RawExpr = innerQ.body.right;
-  let hasDistinctGuard = false;
-  if (innerRange.extras.length === 1 && isVarNeq(innerRange.extras[0], outer.var, innerQ.var)) {
-    hasDistinctGuard = true;
-  } else if (innerRange.extras.length > 0) {
-    return null;
-  }
-  if (!hasDistinctGuard && consequent.kind === "binop" && consequent.op === "==>"
-    && isVarNeq(consequent.left, outer.var, innerQ.var)) {
-    hasDistinctGuard = true;
-    consequent = consequent.right;
-  }
-
-  const neq = extractNeq(consequent);
-  if (!neq) return null;
-  const [lhs, rhs] = neq;
-
-  // Classify operands: one must avoid innerQ.var and the other must avoid outer.var.
-  let outerKey: RawExpr;
-  let innerKey: RawExpr;
-  if (!mentionsVar(lhs, innerQ.var) && !mentionsVar(rhs, outer.var)) {
-    outerKey = lhs;
-    innerKey = rhs;
-  } else if (!mentionsVar(lhs, outer.var) && !mentionsVar(rhs, innerQ.var)) {
-    outerKey = rhs;
-    innerKey = lhs;
-  } else {
-    return null;
-  }
-
-  const sameUpper = outerRange.ubStrict === innerRange.ubStrict && exprEqual(outerRange.ubRaw, innerRange.ubRaw);
-  const sameLower = outerRange.loStrict === innerRange.loStrict && exprEqual(outerRange.loRaw, innerRange.loRaw);
-
-  // Case 1: Pairwise distinctness on a single range `[lo, ub)` / `[lo, ub]`
-  const isTriangular = !hasDistinctGuard && sameUpper && isPlusOneOf(innerRange.loRaw, innerRange.loStrict, outer.var);
-  const isOffDiagonal = hasDistinctGuard && sameUpper && sameLower;
-  if ((isTriangular || isOffDiagonal) && alphaEqual(outerKey, outer.var, innerKey, innerQ.var)) {
-    const { decls, body: keyCode } = loopBody(outerKey, outer.var, innerCtx);
-    const lo = outerRange.lo;
-    const ub = outerRange.ub;
-    const ubOp = outerRange.ubOp;
-    if (mode === "witness") {
-      return `((): number | undefined => { const __lo = ${lo}, __ub = ${ub}; if (!((__lo + 1) ${ubOp} __ub)) return undefined; const __seen = new Map<unknown, number>(); let __min: number | undefined = undefined; for (let ${outer.var} = __lo; ${outer.var} ${ubOp} __ub; ${outer.var}++) { ${decls}const __v = ${keyCode}; if (__v === __v) { const __prev = __seen.get(__v); if (__prev !== undefined) { if (__min === undefined || __prev < __min) { __min = __prev; if (__min === __lo) return __min; } } else { __seen.set(__v, ${outer.var}); } } } return __min; })()`;
-    }
-    return `(() => { const __lo = ${lo}, __ub = ${ub}; if (!((__lo + 1) ${ubOp} __ub)) return true; const __seen = new Set<unknown>(); for (let ${outer.var} = __lo; ${outer.var} ${ubOp} __ub; ${outer.var}++) { ${decls}const __v = ${keyCode}; if (__v === __v) { if (__seen.has(__v)) return false; __seen.add(__v); } } return true; })()`;
-  }
-
-  // Case 2: Pairwise disjointness across two independent ranges
-  if (!hasDistinctGuard
-    && !mentionsVar(innerRange.loRaw, outer.var)
-    && !mentionsVar(innerRange.ubRaw, outer.var)) {
-    const innerOnlyCtx: Ctx = { ...ctx, bound: new Set([...ctx.bound, innerQ.var]) };
-    const { decls: outerDecls, body: outerKeyCode } = loopBody(outerKey, outer.var, innerCtx);
-    const { decls: innerDecls, body: innerKeyCode } = loopBody(innerKey, innerQ.var, innerOnlyCtx);
-    const lo1 = outerRange.lo;
-    const ub1 = outerRange.ub;
-    const ubOp1 = outerRange.ubOp;
-    const lo2 = innerRange.lo;
-    const ub2 = innerRange.ub;
-    const ubOp2 = innerRange.ubOp;
-    if (mode === "witness") {
-      return `((): number | undefined => { const __lo1 = ${lo1}, __ub1 = ${ub1}, __lo2 = ${lo2}, __ub2 = ${ub2}; if (!(__lo1 ${ubOp1} __ub1) || !(__lo2 ${ubOp2} __ub2)) return undefined; const __s = new Set<unknown>(); for (let ${innerQ.var} = __lo2; ${innerQ.var} ${ubOp2} __ub2; ${innerQ.var}++) { ${innerDecls}const __v = ${innerKeyCode}; if (__v === __v) __s.add(__v); } for (let ${outer.var} = __lo1; ${outer.var} ${ubOp1} __ub1; ${outer.var}++) { ${outerDecls}const __v = ${outerKeyCode}; if (__v === __v && __s.has(__v)) return ${outer.var}; } return undefined; })()`;
-    }
-    return `(() => { const __lo1 = ${lo1}, __ub1 = ${ub1}, __lo2 = ${lo2}, __ub2 = ${ub2}; if (!(__lo1 ${ubOp1} __ub1) || !(__lo2 ${ubOp2} __ub2)) return true; const __s = new Set<unknown>(); for (let ${innerQ.var} = __lo2; ${innerQ.var} ${ubOp2} __ub2; ${innerQ.var}++) { ${innerDecls}const __v = ${innerKeyCode}; if (__v === __v) __s.add(__v); } for (let ${outer.var} = __lo1; ${outer.var} ${ubOp1} __ub1; ${outer.var}++) { ${outerDecls}const __v = ${outerKeyCode}; if (__v === __v && __s.has(__v)) return false; } return true; })()`;
-  }
-
-  return null;
+  const { lo, ubOp, ub } = rangeBounds(parsed.range, inner);
+  return { lo, ubOp, ub };
 }
 
 // ── human-readable label for a sub-expression (spec text, bare names) ──
@@ -485,9 +204,9 @@ function collectNotable(e: RawExpr, ctx: Ctx, out: Map<string, string>): void {
 }
 
 // ── per-function check table ──────────────────────────────────────────
-// Clauses lower IN ORDER as short-circuiting statements (not one array literal) so a
-// failed clause stops evaluation and earlier clauses narrow types for later ones —
-// matching how Dafny assumes earlier `requires` when checking a later clause.
+// Clauses lower IN ORDER as short-circuiting early returns so a passing call
+// allocates nothing and earlier clauses narrow types for later ones — matching
+// how Dafny assumes earlier `requires` when checking a later clause.
 function buildChecks(fn: RawFunction, ctx: Ctx, parseExpr: ParseExpr): { lines: string[]; used: Set<string>; skipped: Skip[] } {
   const lines: string[] = [];
   const used = new Set<string>();  // params referenced by some clause's executable code
@@ -495,13 +214,13 @@ function buildChecks(fn: RawFunction, ctx: Ctx, parseExpr: ParseExpr): { lines: 
   const scan = (s: string) => { for (const m of s.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) used.add(m); };
   fn.requires.forEach((src, i) => {
     const id = `${fn.name}#${i}`;
-    const ok = `__ok${i}`;
     try {
       const ast = parseExpr(src);
+      const idLit = JSON.stringify(id);
       const clauseLit = JSON.stringify(src);
       if (ast.kind === "forall") {
         const w = `__w${i}`;
-        const fast = tryLowerPairwiseForall(ast, ctx, "witness");
+        const fast = lowerPairwiseWitness(ast, ctx);
         if (fast !== null) {
           scan(fast);
           lines.push(`  const ${w} = ${fast};`);
@@ -512,18 +231,15 @@ function buildChecks(fn: RawFunction, ctx: Ctx, parseExpr: ParseExpr): { lines: 
           scan(lo); scan(ub); scan(decls); scan(body);
           lines.push(`  const ${w} = ((): number | undefined => { for (let ${ast.var} = ${lo}; ${ast.var} ${ubOp} ${ub}; ${ast.var}++) { ${decls}if (!(${body})) return ${ast.var}; } return undefined; })();`);
         }
-        lines.push(`  const ${ok} = (${w} === undefined);`);
-        lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => ({ ${JSON.stringify(ast.var)}: ${w} })));`);
+        lines.push(`  if (${w} !== undefined) return { id: ${idLit}, clause: ${clauseLit}, detail: { ${JSON.stringify(ast.var)}: ${w} } };`);
       } else {
         const okExpr = lower(ast, ctx);
         const notes = new Map<string, string>();
         collectNotable(ast, ctx, notes);
         scan(okExpr); for (const [, v] of notes) scan(v);
         const detail = `{ ${[...notes].map(([k, v]) => `${JSON.stringify(k)}: ${v}`).join(", ")} }`;
-        lines.push(`  const ${ok} = (${okExpr});`);
-        lines.push(`  __cs.push(__C(${JSON.stringify(id)}, ${clauseLit}, ${ok}, () => (${detail})));`);
+        lines.push(`  if (!(${okExpr})) return { id: ${idLit}, clause: ${clauseLit}, detail: ${detail} };`);
       }
-      lines.push(`  if (!${ok}) return __cs;`);
     } catch (err) {
       if (!(err instanceof NotLowerable)) throw err;
       lines.push(`  // UNENFORCED ${id} (${err.message}): ${src}`);
@@ -535,8 +251,8 @@ function buildChecks(fn: RawFunction, ctx: Ctx, parseExpr: ParseExpr): { lines: 
 
 interface Binding { name: string; type: string; access: string; dflt?: string }
 
-// Each spec param → its checks_ param type, the accessor over the wrapper's `args`, and any
-// default (emitted verbatim as a native checks_ default).
+// Each spec param → its check_ param type, the accessor over the wrapper's `args`, and any
+// default (emitted verbatim as a native check_ default).
 function paramBinding(fn: RawFunction): Binding[] {
   const P = `__P_${fn.name}`;
   const tsParams = fn.tsParams ?? fn.params.map((p): RawTsParam => ({ kind: "simple", binds: [p.name] }));
@@ -561,12 +277,22 @@ function callArgs(fn: RawFunction, binding: Binding[]): string {
   return binding.map((b) => b.access).join(", ");
 }
 
-function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[], parseExpr: ParseExpr): { block: string; skipped: Skip[] } {
+function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[], parseExpr: ParseExpr): { block: string; hasCheck: boolean; skipped: Skip[] } {
+  const P = `__P_${fn.name}`;
+  if (fn.requires.length === 0) {
+    const block = [
+      `type ${P} = Parameters<typeof __core.${fn.name}>;`,
+      `export function ${fn.name}(...args: ${P}): ReturnType<typeof __core.${fn.name}> {`,
+      `  return __core.${fn.name}(...args);`,
+      `}`,
+    ].join("\n");
+    return { block, hasCheck: false, skipped: [] };
+  }
+
   const { lines, used, skipped } = buildChecks(fn, ctx, parseExpr);
-  const checksBody = [`  const __cs: __Check[] = [];`, ...lines, `  return __cs;`].join("\n");
+  const checksBody = [...lines, `  return undefined;`].join("\n");
   const usedAll = new Set(used);  // a param a sibling's default references is used, not underscored
   for (const b of binding) if (b.dflt) for (const m of b.dflt.match(/[A-Za-z_$][\w$]*/g) ?? []) if (ctx.params.has(m)) usedAll.add(m);
-  const P = `__P_${fn.name}`;
   const checksParams = binding
     .map((b) => `${usedAll.has(b.name) ? b.name : "_" + b.name}: ${b.type}${b.dflt !== undefined ? ` = ${b.dflt}` : ""}`)
     .join(", ");
@@ -578,14 +304,16 @@ function emitFunction(fn: RawFunction, ctx: Ctx, binding: Binding[], parseExpr: 
   }
   const block = [
     ...typeDecls,
-    `function checks_${fn.name}(${checksParams}): __Check[] {`,
+    `function check_${fn.name}(${checksParams}): __Fail | undefined {`,
     checksBody,
     `}`,
     `export function ${fn.name}(...args: ${P}): ReturnType<typeof __core.${fn.name}> {`,
-    `  return __enforce(${JSON.stringify(fn.name)}, args, checks_${fn.name}(${callArgs(fn, binding)}), () => __core.${fn.name}(...args));`,
+    `  const __f = check_${fn.name}(${callArgs(fn, binding)});`,
+    `  if (__f) throw new PreconditionError(${JSON.stringify(fn.name)}, __f.clause, __f.id, args, __f.detail);`,
+    `  return __core.${fn.name}(...args);`,
     `}`,
   ].join("\n");
-  return { block, skipped };
+  return { block, hasCheck: true, skipped };
 }
 
 // Emit import statements for the cross-module predicates a clause referenced, grouped by module
@@ -636,12 +364,16 @@ export function runGuard(raw: RawModule, outPath: string, parseExpr: ParseExpr):
   const blocks = perFn.map((x) => x.block);
   const signatureMarkers = signatureSkips.map((s) => `// UNENFORCED ${s.id} (${s.reason}): ${s.src}`);
   const allSkipped = [...signatureSkips, ...perFn.flatMap((x) => x.skipped)];
+  const usesFail = perFn.some((x) => x.hasCheck);
   const usesIn = blocks.some((b) => b.includes("__inOp("));
-  const usesC = blocks.some((b) => b.includes("__C("));  // a file of clause-free functions never calls __C
+  const usesDistinct = blocks.some((b) => b.includes("__distinct("));
+  const usesDisjoint = blocks.some((b) => b.includes("__disjoint("));
   const usesPerm = fns.some((f) => f.requires.some((r) => /\bperm\s*\(/.test(r)));
 
-  const canEntries = perFn.map(({ fn, binding }) =>
-    `  ${fn.name}: (...args: __P_${fn.name}): boolean => __holds(checks_${fn.name}(${callArgs(fn, binding)})),`);
+  const canEntries = perFn.map(({ fn, binding, hasCheck }) =>
+    hasCheck
+      ? `  ${fn.name}: (...args: __P_${fn.name}): boolean => check_${fn.name}(${callArgs(fn, binding)}) === undefined,`
+      : `  ${fn.name}: (..._args: __P_${fn.name}): boolean => true,`);
 
   const crossImports = emitCrossImports(usedImports);  // named imports for cross-module predicates
 
@@ -668,14 +400,13 @@ export function runGuard(raw: RawModule, outPath: string, parseExpr: ParseExpr):
     `    Object.defineProperty(this, "detail", { enumerable: false });`,
     `  }`,
     `}`,
-    ``,
-    `type __Check = { id: string; clause: string; ok: boolean; detail: () => unknown };`,
-    ...(usesC ? [`const __C = (id: string, clause: string, ok: boolean, detail: () => unknown): __Check => ({ id, clause, ok, detail });`] : []),
-    `function __enforce<R>(fn: string, args: unknown[], checks: __Check[], call: () => R): R {`,
-    `  for (const c of checks) if (!c.ok) throw new PreconditionError(fn, c.clause, c.id, args, c.detail());`,
-    `  return call();`,
-    `}`,
-    `const __holds = (checks: __Check[]): boolean => checks.every((c) => c.ok);`,
+    ...(usesFail ? [``, `type __Fail = { id: string; clause: string; detail: unknown };`] : []),
+    ...(usesDistinct
+      ? [`const __distinct = (lo: number, hi: number, f: (i: number) => unknown): number | undefined => { if (lo + 1 >= hi) return undefined; const s = new Set<unknown>(); let n = 0; for (let i = lo; i < hi; i++) { const v = f(i); if (v === v) { s.add(v); n++; } } if (s.size === n) return undefined; const seen = new Map<unknown, number>(); let min: number | undefined; for (let i = lo; i < hi; i++) { const v = f(i); if (v === v) { const prev = seen.get(v); if (prev !== undefined) { if (min === undefined || prev < min) { min = prev; if (min === lo) return min; } } else seen.set(v, i); } } return min; };`]
+      : []),
+    ...(usesDisjoint
+      ? [`const __disjoint = (lo1: number, hi1: number, f: (i: number) => unknown, lo2: number, hi2: number, g: (j: number) => unknown): number | undefined => { if (lo1 >= hi1 || lo2 >= hi2) return undefined; const s = new Set<unknown>(); for (let j = lo2; j < hi2; j++) { const v = g(j); if (v === v) s.add(v); } if (s.size === 0) return undefined; for (let i = lo1; i < hi1; i++) { const v = f(i); if (v === v && s.has(v)) return i; } return undefined; };`]
+      : []),
     ...(usesIn
       ? [`const __inOp = (x: unknown, c: unknown): boolean => Array.isArray(c) ? c.includes(x) : c instanceof Set ? c.has(x) : c instanceof Map ? c.has(x) : (!!c && typeof c === "object") ? Object.prototype.hasOwnProperty.call(c, x as PropertyKey) : false;`]
       : []),
